@@ -516,6 +516,22 @@ nav button.on{color:var(--sand)}
       </div>
 
       <div class="card">
+        <h2>Transfer mode</h2>
+        <div class="note">A Bluetooth write carries only as many bytes as the link's MTU allows
+        &mdash; 20 on a default connection. Pattern data frames are 168 bytes, so they have to be
+        split and reassembled by the table. If uploads never commit, try the other modes here.</div>
+        <div class="gap"></div>
+        <label class="fld"><span>How pattern data is written</span>
+          <select id="xferMode">
+            <option value="chunk20">Split into 20-byte writes (default)</option>
+            <option value="chunk20resp">Split, confirmed writes (slower, flow controlled)</option>
+            <option value="chunk128">Split into 128-byte writes</option>
+            <option value="whole">Whole frame in one write</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="card">
         <h2>Library backup</h2>
         <div class="note">Names, thumbnails and pattern geometry live only in this browser.
         Export regularly if you have put work into them.</div>
@@ -2250,6 +2266,13 @@ class DriftTable extends EventTarget {
     this.log = [];
     this.gatingProductive = null;
     this.verbose = false;
+    // A single ATT write carries MTU-3 bytes; the 23-byte default leaves 20.
+    // Upload data frames are 168 bytes, so unless the link negotiated a bigger
+    // MTU they must be split across writes and reassembled by the table using
+    // the 0x7B + length framing. 0 disables splitting.
+    this.writeChunkSize = 20;
+    this.writeChunkGapMs = 4;
+    this.writeWithResponse = false;
     this.inventory = [];
     this._chain = Promise.resolve();
     this._nudgeTimer = null;
@@ -2469,16 +2492,34 @@ class DriftTable extends EventTarget {
 
   // -------------------------------------------------------------- transmit
 
-  async send(bytes, { withResponse = false, label = '' } = {}) {
+  async _rawWrite(chunk, withResponse) {
+    const canNoResponse = this.writeChar.properties.writeWithoutResponse &&
+      typeof this.writeChar.writeValueWithoutResponse === 'function';
+    if (!withResponse && canNoResponse) await this.writeChar.writeValueWithoutResponse(chunk);
+    else if (typeof this.writeChar.writeValueWithResponse === 'function') await this.writeChar.writeValueWithResponse(chunk);
+    else await this.writeChar.writeValue(chunk);
+  }
+
+  async send(bytes, { withResponse = null, label = '' } = {}) {
     if (!this.writeChar) throw new Error('not connected');
     const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const resp = withResponse === null ? this.writeWithResponse : withResponse;
+    const limit = this.writeChunkSize;
+
+    // One frame, one critical section. A split frame must not be interleaved
+    // with another write - a heartbeat reply landing between two chunks would
+    // corrupt it on the wire, and the table would drop the packet.
     await this.gatt(async () => {
-      const canNoResponse = this.writeChar.properties.writeWithoutResponse &&
-        typeof this.writeChar.writeValueWithoutResponse === 'function';
-      if (!withResponse && canNoResponse) await this.writeChar.writeValueWithoutResponse(buf);
-      else if (typeof this.writeChar.writeValueWithResponse === 'function') await this.writeChar.writeValueWithResponse(buf);
-      else await this.writeChar.writeValue(buf);
+      if (limit > 0 && buf.length > limit) {
+        for (let off = 0; off < buf.length; off += limit) {
+          await this._rawWrite(buf.slice(off, Math.min(off + limit, buf.length)), resp);
+          if (this.writeChunkGapMs > 0 && off + limit < buf.length) await sleep(this.writeChunkGapMs);
+        }
+      } else {
+        await this._rawWrite(buf, resp);
+      }
     });
+
     this.txCounter++;
     if (label) this.trace('TX', `${label} ${P.toHex(buf)}`);
   }
@@ -2752,7 +2793,9 @@ class DriftTable extends EventTarget {
     };
 
     try {
-      this.trace('UPLOAD', `begin id=${patternId} points=${points.length} packets=${packetCount}${large ? ' (large profile)' : ''}`);
+      this.trace('UPLOAD', `begin id=${patternId} points=${points.length} packets=${packetCount}` +
+        `${large ? ' (large profile)' : ''} chunk=${this.writeChunkSize || 'whole frame'}` +
+        ` mode=${this.writeWithResponse ? 'with-response' : 'no-response'}`);
       report('begin', 0);
       await this.sendControl(frames[0], { retries: 3, label: 'upload begin' });
       await sleep(TIMING.beginSettle * 1000);
@@ -2832,7 +2875,7 @@ const { DriftTable, TIMING } = BLE;
 
 
 
-const BUILD = '20261206-2048';
+const BUILD = '20261206-2116';
 const $ = sel => document.querySelector(sel);
 const $$ = sel => Array.from(document.querySelectorAll(sel));
 const fmt = n => n.toLocaleString();
@@ -3790,6 +3833,26 @@ function confirmSheet(title, message, confirmLabel) {
 }
 
 // ---------------------------------------------------------------- settings
+
+const XFER_MODES = {
+  chunk20:     { chunk: 20,  response: false },
+  chunk20resp: { chunk: 20,  response: true },
+  chunk128:    { chunk: 128, response: false },
+  whole:       { chunk: 0,   response: false },
+};
+function applyXferMode(key) {
+  const m = XFER_MODES[key] || XFER_MODES.chunk20;
+  table.writeChunkSize = m.chunk;
+  table.writeWithResponse = m.response;
+}
+applyXferMode(settings.xferMode || 'chunk20');
+$('#xferMode').value = settings.xferMode || 'chunk20';
+$('#xferMode').addEventListener('change', () => {
+  const v = $('#xferMode').value;
+  applyXferMode(v);
+  persist({ xferMode: v });
+  toast('Transfer mode set');
+});
 
 table.verbose = settings.verbose !== false;
 bindSwitch($('#swVerbose'), table.verbose, v => { table.verbose = v; persist({ verbose: v }); });
