@@ -549,6 +549,10 @@ nav button.on{color:var(--sand)}
         <div class="row between tiny" style="margin-bottom:10px">
           <span class="muted">Channel</span><span class="mono" id="diagChan">&mdash;</span>
         </div>
+        <div class="toggle" style="border-top:0">
+          <div><b>Verbose packet log</b><div class="tiny">Record every frame the table sends</div></div>
+          <button class="sw on" id="swVerbose"></button>
+        </div>
         <div class="tiny muted" style="margin-bottom:4px">Bluetooth channels seen</div>
         <div class="log mono" id="diagInv" style="max-height:120px;margin-bottom:12px">Not scanned yet.</div>
         <div class="log" id="logBox">Nothing yet.</div>
@@ -2142,6 +2146,7 @@ const BLE = (() => {
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 const TIMING = {
+  uploadKeepaliveSeconds: 1.2,
   uploadCadence: 0.035,
   uploadSlowStartCadence: 0.08,
   slowStartPackets: 8,
@@ -2176,6 +2181,7 @@ class DriftTable extends EventTarget {
     this.uploadStatusEvents = [];
     this.log = [];
     this.gatingProductive = null;
+    this.verbose = false;
     this.inventory = [];
     this._chain = Promise.resolve();
     this._nudgeTimer = null;
@@ -2191,7 +2197,7 @@ class DriftTable extends EventTarget {
   trace(kind, message) {
     const entry = { t: Date.now(), kind, message };
     this.log.push(entry);
-    if (this.log.length > 600) this.log.splice(0, 200);
+    if (this.log.length > 1200) this.log.splice(0, 400);
     this.emit('trace', entry);
   }
 
@@ -2424,6 +2430,10 @@ class DriftTable extends EventTarget {
     this.lastRxAt = Date.now();
     const cmd = P.getCommand(frame);
 
+    if (this.verbose && cmd !== P.CMD.HEARTBEAT) {
+      this.trace('RX', `${P.commandName(frame)} ${P.toHex(frame)}`);
+    }
+
     if (cmd === P.CMD.HEARTBEAT) {
       this.send(P.heartbeatReply()).catch(() => {});
       return;
@@ -2448,7 +2458,7 @@ class DriftTable extends EventTarget {
       // During an upload, 0x34 belongs to the upload callback channel instead.
       if (this.imageIds.ingest(frame)) {
         this.patternIds = this.imageIds.snapshot.slice();
-        this.trace('RX', `pattern list: ${this.patternIds.length} ids`);
+        this.trace('RX', `pattern list: ${this.patternIds.length} ids [${this.patternIds.join(',')}]`);
         this.emit('patterns', { ids: this.patternIds });
       }
       return;
@@ -2458,7 +2468,18 @@ class DriftTable extends EventTarget {
       const decoded = P.decodeCurrentState(frame);
       if (decoded) {
         this.state = decoded;
+        if (this.verbose) {
+          this.trace('STATE', `id=${decoded.currentId} ${decoded.runState} ` +
+            `progress=${decoded.progress} playlist=${decoded.isPlaylist} name="${decoded.name}"`);
+        }
         this.emit('state', decoded);
+      } else {
+        // Field offsets hang off an "A_11"/"B_11" firmware marker; a frame that
+        // will not decode usually means this firmware lays them out differently.
+        this.stateDecodeFailures = (this.stateDecodeFailures || 0) + 1;
+        if (this.stateDecodeFailures <= 3) {
+          this.trace('STATE', `undecodable 0x35 (${frame.length}B) ${P.toHex(frame)}`);
+        }
       }
       return;
     }
@@ -2574,13 +2595,22 @@ class DriftTable extends EventTarget {
     const took = () => this.state && this.state.currentId === id && this.state.playState === 1;
     if (took()) return true;
 
+    // If this table has never sent a state frame we can read, absence of
+    // confirmation says nothing about whether the start worked. Report that
+    // honestly instead of claiming failure.
+    if (!this.state) {
+      this.trace('START', `no readable state from this table; cannot confirm slot ${id}`);
+      return 'unverified';
+    }
+
     this.trace('START', `retry: state=${this.state?.currentId}/${this.state?.playState} wanted ${id}`);
     await this.sendControl(P.startPattern(id), { label: `start pattern ${id} retry` });
     await sleep(100);
     await this.sendControl(P.startDraw(), { label: 'start draw retry' });
     await sleep(600);
     await this.refreshState({ waitSeconds: 0.9 });
-    return took();
+    if (took()) return true;
+    return this.state ? false : 'unverified';
   }
 
   // -------------------------------------------------------------- wake lock
@@ -2629,35 +2659,33 @@ class DriftTable extends EventTarget {
       await this.sendControl(frames[0], { retries: 3, label: 'upload begin' });
       await sleep(TIMING.beginSettle * 1000);
 
-      let timeoutStreak = 0, gateHits = 0, gateMisses = 0;
+      // The native client paces data packets by cadence alone (its gate_data_rx
+      // is false) and interleaves an ACK keepalive roughly every 1.2s. Without
+      // that keepalive the firmware sees a long silent stretch and drops the
+      // upload session, which is why a transfer could finish and never commit.
+      let lastKeepalive = Date.now();
+      let keepalives = 0;
+
       for (let i = 0; i < dataFrames.length; i++) {
         if (signal?.aborted) throw new Error('upload cancelled');
 
+        const started = performance.now();
+        await this.send(dataFrames[i]);
         const slow = i < TIMING.slowStartPackets;
-        const got = await this._sendPaced(dataFrames[i], {
-          cadenceMs: slow ? TIMING.uploadSlowStartCadence * 1000 : cadence,
-          gateSeconds: TIMING.rxGateTimeoutData,
-          gate: this.gatingProductive !== false,
-        });
+        const target = slow ? TIMING.uploadSlowStartCadence * 1000 : cadence;
 
-        // Gating is flow control, so it only earns its latency while the table
-        // is actually answering. If it stays silent, fall back to pure cadence
-        // instead of paying the gate timeout on every remaining packet.
-        if (this.gatingProductive !== false) {
-          if (got) { gateHits++; timeoutStreak = 0; }
-          else { gateMisses++; timeoutStreak++; }
-          if (this.gatingProductive === null && gateHits + gateMisses >= 20) {
-            this.gatingProductive = gateHits > 0;
-            this.trace('UPLOAD', `rx gating ${this.gatingProductive ? 'active' : 'disabled (table silent)'}`);
-          }
-          if (timeoutStreak >= 24) {
-            this.gatingProductive = false;
-            this.trace('UPLOAD', 'rx gating disabled after repeated timeouts');
-          }
+        if (Date.now() - lastKeepalive >= TIMING.uploadKeepaliveSeconds * 1000) {
+          await this.send(P.ACK_PACKET);
+          lastKeepalive = Date.now();
+          keepalives++;
         }
+
+        const remaining = target - (performance.now() - started);
+        if (remaining > 0) await sleep(remaining);
 
         if ((i & 7) === 0 || i === dataFrames.length - 1) report('data', i + 1);
       }
+      this.trace('UPLOAD', `data phase done, ${keepalives} keepalives sent`);
 
       report('finalise', packetCount);
       await sleep(TIMING.endPhaseDelay * 1000);
@@ -2706,7 +2734,7 @@ const { DriftTable, TIMING } = BLE;
 
 
 
-const BUILD = '20261206-2005';
+const BUILD = '20261206-2033';
 const $ = sel => document.querySelector(sel);
 const $$ = sel => Array.from(document.querySelectorAll(sel));
 const fmt = n => n.toLocaleString();
@@ -2742,6 +2770,10 @@ function showView(name) {
   window.scrollTo(0, 0);
   if (name === 'patterns') renderGrid();
   if (name === 'lists') renderLists();
+  if (name === 'settings') {
+    renderLog();
+    if (table.inventory?.length) $('#diagInv').textContent = table.inventory.join('\n');
+  }
 }
 $$('nav button').forEach(b => b.addEventListener('click', () => showView(b.dataset.view)));
 
@@ -2888,7 +2920,7 @@ table.addEventListener('trace', () => {
 
 function renderLog() {
   const box = $('#logBox');
-  const lines = table.log.slice(-120).map(e => {
+  const lines = table.log.slice(-250).map(e => {
     const t = new Date(e.t).toLocaleTimeString([], { hour12: false });
     return `${t} ${e.kind.padEnd(9)} ${e.message}`;
   });
@@ -3170,7 +3202,11 @@ async function playSlot(slot) {
   try {
     toast(`Starting slot ${slot}…`);
     const ok = await table.startPattern(slot);
-    if (!ok) toast('Table did not confirm the start', true);
+    if (ok === 'unverified') {
+      toast(`Sent slot ${slot}. This table reports no readable status, so I cannot confirm it.`);
+    } else if (!ok) {
+      toast('Table did not confirm the start', true);
+    }
   } catch (e) { toast(e.message, true); }
 }
 
@@ -3636,6 +3672,9 @@ function confirmSheet(title, message, confirmLabel) {
 }
 
 // ---------------------------------------------------------------- settings
+
+table.verbose = settings.verbose !== false;
+bindSwitch($('#swVerbose'), table.verbose, v => { table.verbose = v; persist({ verbose: v }); });
 
 $('#namePrefix').value = settings.namePrefix || '';
 $('#namePrefix').addEventListener('change', () => persist({ namePrefix: $('#namePrefix').value.trim() }));
