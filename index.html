@@ -516,10 +516,27 @@ nav button.on{color:var(--sand)}
       </div>
 
       <div class="card">
+        <h2>Diagnostics report</h2>
+        <div class="note">Runs each command on its own and reports whether the table's own status
+        actually changed. Takes about a minute and will move the table. Send me the result.</div>
+        <div class="gap"></div>
+        <label class="fld"><span>Free slot to test a one-packet upload (0 to skip)</span>
+          <input type="number" id="diagSlot" min="0" max="600" value="0"></label>
+        <button class="btn primary full" id="btnDiag">Run diagnostics</button>
+        <div id="diagOut" class="log mono hidden" style="margin-top:12px;max-height:320px"></div>
+        <button class="btn ghost full hidden" id="btnCopyDiag" style="margin-top:8px">Copy report</button>
+      </div>
+
+      <div class="card">
         <h2>Transfer mode</h2>
         <div class="note">A Bluetooth write carries only as many bytes as the link's MTU allows
         &mdash; 20 on a default connection. Pattern data frames are 168 bytes, so they have to be
         split and reassembled by the table. If uploads never commit, try the other modes here.</div>
+        <div class="gap"></div>
+        <div class="toggle" style="border-top:0">
+          <div><b>Pause playback while uploading</b><div class="tiny">Quiesce the table before writing</div></div>
+          <button class="sw on" id="swPauseUpload"></button>
+        </div>
         <div class="gap"></div>
         <label class="fld"><span>How pattern data is written</span>
           <select id="xferMode">
@@ -995,6 +1012,9 @@ function decodeCurrentState(frame) {
     const playState    = playStateRaw & 0x00ff;
     const aux1         = le16(payload, vi - 6);
     const aux2         = le16(payload, vi - 4);
+    // Two bytes before the version marker track the lamp brightness, which
+    // makes brightness commands verifiable rather than fire-and-forget.
+    const brightness   = le16(payload, vi - 2) & 0x00ff;
     const progress = (((progressA >> 8) & 0xff) === (playState & 0xff)) ? progressB : progressA;
 
     // Name sits after FF FF FF plus one byte whose value varies by firmware
@@ -1009,7 +1029,7 @@ function decodeCurrentState(frame) {
     const isPlaylist = frame[4] !== 0x00;
     return {
       name, currentId, progress, playState, playStateRaw, aux1, aux2, isPlaylist,
-      firmware, colorToken,
+      firmware, colorToken, brightness,
       runState: RUNSTATE[playState] || `unknown(${playState})`,
       pauseBetweenEnabled: isPlaylist ? Boolean(aux1 & 0x0001) : null,
       playlistTrackIndexHint: isPlaylist ? (aux2 & 0x00ff) : null,
@@ -2230,6 +2250,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 const TIMING = {
   uploadKeepaliveSeconds: 1.2,
+  firstDataReplayPackets: 8,
   uploadCadence: 0.035,
   uploadSlowStartCadence: 0.08,
   slowStartPackets: 8,
@@ -2262,6 +2283,7 @@ class DriftTable extends EventTarget {
     this.patternIds = [];
     this.playlistNames = [];
     this.palette = null;
+    this._probeFrames = null;
     this.uploadStatusEvents = [];
     this.log = [];
     this.gatingProductive = null;
@@ -2273,6 +2295,9 @@ class DriftTable extends EventTarget {
     this.writeChunkSize = 20;
     this.writeChunkGapMs = 4;
     this.writeWithResponse = false;
+    // The table is normally mid-pattern. Flash writes may be refused while the
+    // motors are running, so playback is paused for the transfer by default.
+    this.pauseDuringUpload = true;
     this.inventory = [];
     this._chain = Promise.resolve();
     this._nudgeTimer = null;
@@ -2543,6 +2568,7 @@ class DriftTable extends EventTarget {
 
   _handleFrame(frame) {
     this.rxCounter++;
+    if (this._probeFrames) this._probeFrames.push(P.toHex(frame));
     this.lastRxAt = Date.now();
     const cmd = P.getCommand(frame);
 
@@ -2729,9 +2755,14 @@ class DriftTable extends EventTarget {
     await this.sendControl(P.startDraw(), { label: 'start draw' });
     if (!verify) return true;
 
-    await sleep(450);
-    await this.refreshState({ waitSeconds: 0.9 });
     const took = () => this.state && this.state.currentId === id && this.state.playState === 1;
+    // The table can take a couple of seconds to report the new slot, so poll
+    // rather than judging on one early read.
+    await sleep(400);
+    for (let i = 0; i < 8 && !took(); i++) {
+      await this.send(P.ACK_PACKET).catch(() => {});
+      await sleep(350);
+    }
     if (took()) return true;
 
     // If this table has never sent a state frame we can read, absence of
@@ -2765,6 +2796,107 @@ class DriftTable extends EventTarget {
     this._wakeLock = null;
   }
 
+  // -------------------------------------------------------------- diagnostics
+
+  // Exercise each command in isolation and report what the table did about it.
+  // The state frame carries the active colour, brightness and pattern, so most
+  // commands can be checked rather than assumed.
+  async runDiagnostics({ onProgress = null, uploadSlot = 0 } = {}) {
+    if (!this.connected) throw new Error('not connected');
+    const lines = [];
+    const say = t => { lines.push(t); onProgress?.(t, lines); };
+
+    const settle = async ms => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        await this.send(P.ACK_PACKET).catch(() => {});
+        await sleep(300);
+      }
+    };
+
+    const probe = async (label, fn, read, waitMs = 2200) => {
+      const before = read ? read() : null;
+      this._probeFrames = [];
+      try { await fn(); } catch (e) { say(`  ${label}: send FAILED (${e.message})`); this._probeFrames = null; return; }
+      await settle(waitMs);
+      const frames = this._probeFrames; this._probeFrames = null;
+      const after = read ? read() : null;
+      const noise = /^7B(0530|0837|08B7|0A37|0AB7|0531|0536)/;
+      const replies = frames.filter(f => !noise.test(f));
+      if (!read) say(`  ${label}: sent, ${replies.length} notable frames`);
+      else if (String(before) === String(after)) say(`  ${label}: NO CHANGE (still ${before})`);
+      else say(`  ${label}: CHANGED ${before} -> ${after}`);
+    };
+
+    say(`Drift diagnostics - firmware ${this.state?.firmware || 'unknown'}`);
+    say(`channel write=${this.writeChar.uuid.slice(4, 8)} notify=${this.notifyChar.uuid.slice(4, 8)}`);
+    say(`transfer chunk=${this.writeChunkSize || 'whole'} mode=${this.writeWithResponse ? 'with-response' : 'no-response'}`);
+    say('');
+
+    await this.refreshState({ waitSeconds: 2 });
+    const st = this.state;
+    say(st ? `state: slot ${st.currentId}, ${st.runState}, colour ${st.colorToken}, brightness ${st.brightness}`
+          : 'state: NOT READABLE');
+    say(`known pattern ids: [${this.patternIds.join(',') || 'none'}]`);
+    say(`playlists: [${this.playlistNames.join(',') || 'none'}]`);
+    say('');
+
+    const colour = () => this.state?.colorToken;
+    const bright = () => this.state?.brightness;
+    const slot = () => this.state?.currentId;
+    const run = () => this.state?.playState;
+
+    say('COLOUR');
+    const tokens = (this.palette || []).map(c => c.token);
+    for (const t of tokens.slice(0, 3)) {
+      await probe(`token "${t}"`, () => this.setColorToken(t), colour);
+    }
+    await probe('rgb 255,0,0', () => this.setColorRgb(255, 0, 0), colour);
+
+    say('');
+    say('BRIGHTNESS');
+    const b0 = bright();
+    await probe('set 25', () => this.setBrightness(25), bright);
+    await probe('set 80', () => this.setBrightness(80), bright);
+    if (b0 != null) await this.setBrightness(b0).catch(() => {});
+
+    say('');
+    say('MOTION');
+    await probe('speed 0%', () => this.setSpeedPercent(0), null);
+    await probe('speed 100%', () => this.setSpeedPercent(100), null);
+    await probe('play/pause', () => this.togglePlayPause(), run);
+    await probe('play/pause back', () => this.togglePlayPause(), run);
+
+    say('');
+    say('UPLOAD (single packet)');
+    if (uploadSlot > 0) {
+      const pts = [];
+      for (let i = 0; i < 40; i++) pts.push([Math.round(i * 9000), Math.round(50000 + i * 1000)]);
+      const before = this.patternIds.slice();
+      this.uploadStatusEvents = [];
+      this._probeFrames = [];
+      try {
+        const res = await this.upload(uploadSlot, pts, {});
+        const frames = this._probeFrames || []; this._probeFrames = null;
+        const status = frames.filter(f => /^7B..(13|34|B4|B3)/.test(f));
+        say(`  slot ${uploadSlot}: 1 packet sent in ${res.seconds.toFixed(1)}s`);
+        say(`  commit marker: ${res.commitMarker ? 'YES' : 'none'}`);
+        say(`  appears in list: ${res.present ? 'YES' : 'no'}`);
+        say(`  upload-related replies: ${status.length ? status.join(' ') : 'NONE'}`);
+        say(`  ids before [${before.join(',')}] after [${this.patternIds.join(',')}]`);
+      } catch (e) {
+        this._probeFrames = null;
+        say(`  upload FAILED: ${e.message}`);
+      }
+    } else {
+      say('  skipped (no free slot chosen)');
+    }
+
+    say('');
+    say(`frames in/out this session: ${this.rxCounter}/${this.txCounter}`);
+    return lines.join('\n');
+  }
+
   // -------------------------------------------------------------- upload
 
   async upload(patternId, points, { onProgress = null, signal = null } = {}) {
@@ -2783,6 +2915,7 @@ class DriftTable extends EventTarget {
     this.gatingProductive = null;
     const baselineIds = new Set(this.patternIds);
     const t0 = Date.now();
+    let resumeAfter = false;
 
     const report = (phase, done, extra = {}) => {
       const pct = packetCount ? done / packetCount : 0;
@@ -2793,6 +2926,14 @@ class DriftTable extends EventTarget {
     };
 
     try {
+      // Quiesce the table before writing to it, then restore afterwards.
+      if (this.pauseDuringUpload && this.state && this.state.playState === 1) {
+        this.trace('UPLOAD', 'pausing playback before transfer');
+        await this.sendControl(P.TOGGLE_PLAY_PAUSE, { retries: 1, label: 'pause for upload' });
+        await sleep(800);
+        resumeAfter = true;
+      }
+
       this.trace('UPLOAD', `begin id=${patternId} points=${points.length} packets=${packetCount}` +
         `${large ? ' (large profile)' : ''} chunk=${this.writeChunkSize || 'whole frame'}` +
         ` mode=${this.writeWithResponse ? 'with-response' : 'no-response'}`);
@@ -2826,7 +2967,15 @@ class DriftTable extends EventTarget {
 
         if ((i & 7) === 0 || i === dataFrames.length - 1) report('data', i + 1);
       }
-      this.trace('UPLOAD', `data phase done, ${keepalives} keepalives sent`);
+      // The native client replays the opening packets once by default, which
+      // implies the firmware can miss the start of a transfer.
+      const replay = Math.min(TIMING.firstDataReplayPackets, dataFrames.length);
+      for (let i = 0; i < replay; i++) {
+        if (signal?.aborted) break;
+        await this.send(dataFrames[i]);
+        await sleep(cadence);
+      }
+      this.trace('UPLOAD', `data phase done, ${keepalives} keepalives sent, ${replay} opening packets replayed`);
 
       report('finalise', packetCount);
       await sleep(TIMING.endPhaseDelay * 1000);
@@ -2860,6 +3009,10 @@ class DriftTable extends EventTarget {
       this._uploadActive = false;
       this._releaseWakeLock();
       this.startNudging();
+      if (typeof resumeAfter !== 'undefined' && resumeAfter) {
+        this.trace('UPLOAD', 'resuming playback');
+        await this.sendControl(P.TOGGLE_PLAY_PAUSE, { retries: 1, label: 'resume after upload' }).catch(() => {});
+      }
     }
   }
 }
@@ -2875,7 +3028,7 @@ const { DriftTable, TIMING } = BLE;
 
 
 
-const BUILD = '20261206-2116';
+const BUILD = '20261206-2344';
 const $ = sel => document.querySelector(sel);
 const $$ = sel => Array.from(document.querySelectorAll(sel));
 const fmt = n => n.toLocaleString();
@@ -3091,6 +3244,10 @@ table.addEventListener('state', e => {
   $('#npSub').textContent = bits.join(' · ');
   $('#npState').textContent = s.runState;
   if (s.colorToken) markActiveSwatch(s.colorToken);
+  if (typeof s.brightness === 'number' && document.activeElement !== $('#bri')) {
+    $('#bri').value = s.brightness;
+    $('#briVal').textContent = `${s.brightness}%`;
+  }
   if (s.firmware) $('#diagFirmware').textContent = s.firmware;
 
   $('#playIcon').innerHTML = s.playState === 1
@@ -3854,11 +4011,43 @@ $('#xferMode').addEventListener('change', () => {
   toast('Transfer mode set');
 });
 
+table.pauseDuringUpload = settings.pauseDuringUpload !== false;
+bindSwitch($('#swPauseUpload'), table.pauseDuringUpload,
+  v => { table.pauseDuringUpload = v; persist({ pauseDuringUpload: v }); });
+
 table.verbose = settings.verbose !== false;
 bindSwitch($('#swVerbose'), table.verbose, v => { table.verbose = v; persist({ verbose: v }); });
 
 $('#namePrefix').value = settings.namePrefix || '';
 $('#namePrefix').addEventListener('change', () => persist({ namePrefix: $('#namePrefix').value.trim() }));
+
+let diagText = '';
+$('#btnDiag').addEventListener('click', async () => {
+  if (!table.connected) { toast('Connect first', true); return; }
+  const out = $('#diagOut');
+  out.classList.remove('hidden');
+  out.textContent = 'Running…';
+  $('#btnDiag').disabled = true;
+  try {
+    diagText = await table.runDiagnostics({
+      uploadSlot: Number($('#diagSlot').value) || 0,
+      onProgress: (_line, all) => { out.textContent = all.join('\n'); out.scrollTop = out.scrollHeight; },
+    });
+    $('#btnCopyDiag').classList.remove('hidden');
+    toast('Diagnostics complete');
+  } catch (e) {
+    out.textContent += `\n\nFAILED: ${e.message}`;
+    toast(e.message, true);
+  } finally {
+    $('#btnDiag').disabled = false;
+  }
+});
+$('#btnCopyDiag').addEventListener('click', async () => {
+  const full = diagText + '\n\n--- log ---\n' +
+    table.log.slice(-200).map(e => `${e.kind} ${e.message}${e.repeat > 1 ? ` (x${e.repeat})` : ''}`).join('\n');
+  try { await navigator.clipboard.writeText(full); toast('Report copied'); }
+  catch { toast('Could not copy', true); }
+});
 
 $('#btnExport').addEventListener('click', async () => {
   try {
