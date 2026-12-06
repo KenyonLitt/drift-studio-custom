@@ -116,9 +116,46 @@ async function connect() {
     renderGrid();
   } catch (e) {
     setLink('idle', 'Connect');
-    if (e && /cancell?ed|User cancelled/i.test(e.message || '')) { setLink('idle', 'Connect'); return; }
-    toast(e.message || 'Could not connect', true);
+    const msg = e?.message || 'Could not connect';
+    if (/cancell?ed|User cancelled|chooser/i.test(msg)) return;
+    // Discovery failures carry a device report; a toast would cut it off.
+    if (msg.length > 70 || msg.includes('\n')) showConnectReport(msg);
+    else toast(msg, true);
   }
+}
+
+// Long connection errors get a readable panel with a copy button, so the device
+// report can be sent on without retyping it.
+function showConnectReport(msg) {
+  openSheet('Connection problem', body => {
+    const pre = document.createElement('div');
+    pre.className = 'log';
+    pre.style.maxHeight = '300px';
+    pre.textContent = msg;
+    body.appendChild(pre);
+
+    const gap = document.createElement('div');
+    gap.className = 'gap';
+    body.appendChild(gap);
+
+    const copy = document.createElement('button');
+    copy.className = 'btn full';
+    copy.textContent = 'Copy report';
+    copy.style.marginBottom = '8px';
+    copy.addEventListener('click', async () => {
+      const full = msg + '\n\n--- log ---\n' +
+        table.log.slice(-60).map(e => `${e.kind} ${e.message}`).join('\n');
+      try { await navigator.clipboard.writeText(full); toast('Report copied'); }
+      catch { toast('Could not copy', true); }
+    });
+    body.appendChild(copy);
+
+    const again = document.createElement('button');
+    again.className = 'btn primary full';
+    again.textContent = 'Try again';
+    again.addEventListener('click', () => { closeSheet(); connect(); });
+    body.appendChild(again);
+  });
 }
 
 $('#linkBtn').addEventListener('click', () => table.connected ? showView('settings') : connect());
@@ -144,6 +181,7 @@ table.addEventListener('trace', () => {
     $('#diagChan').textContent =
       `${table.writeChar.uuid.slice(4, 8)} → / ← ${table.notifyChar.uuid.slice(4, 8)}`;
   }
+  if (table.inventory?.length) $('#diagInv').textContent = table.inventory.join('\n');
   if ($('#v-settings').classList.contains('active')) renderLog();
 });
 

@@ -45,6 +45,7 @@ export class DriftTable extends EventTarget {
     this.uploadStatusEvents = [];
     this.log = [];
     this.gatingProductive = null;
+    this.inventory = [];
     this._chain = Promise.resolve();
     this._nudgeTimer = null;
     this._wakeLock = null;
@@ -95,7 +96,13 @@ export class DriftTable extends EventTarget {
 
     await this._discover();
 
-    await this.gatt(() => this.notifyChar.startNotify());
+    try {
+      await this.gatt(() => this.notifyChar.startNotify());
+    } catch (e) {
+      throw new Error(`The table accepted the connection but refused to stream ` +
+        `notifications on ${this.notifyChar.uuid.slice(4, 8)} (${e.message}). ` +
+        `Channels seen: ${this.inventory.join('  ')}`);
+    }
     this.notifyChar.addEventListener('characteristicvaluechanged', e => this._onNotify(e));
     this.connected = true;
     this.emit('status', { phase: 'subscribed', name: this.device.name || 'table' });
@@ -112,51 +119,121 @@ export class DriftTable extends EventTarget {
     return { name: this.device.name || 'table', initComplete: this.initComplete };
   }
 
+  // Characteristic discovery.
+  //
+  // Deliberately paranoid: different firmware revisions and different Android
+  // GATT stacks expose this module in slightly different shapes, so nothing is
+  // assumed beyond "an object that can actually do the job". Every candidate is
+  // checked for the methods we will call before it is accepted, and the full
+  // inventory is kept so a failure can be reported precisely.
   async _discover() {
+    const canNotify = c => c && typeof c.startNotify === 'function' &&
+      typeof c.addEventListener === 'function';
+    const canWrite = c => c && (typeof c.writeValueWithoutResponse === 'function' ||
+      typeof c.writeValueWithResponse === 'function' || typeof c.writeValue === 'function');
+    const short = uuid => (typeof uuid === 'string' && uuid.length === 36)
+      ? uuid.slice(4, 8).toLowerCase() : String(uuid).toLowerCase();
+
     let services = [];
     try {
-      services = await this.gatt(() => this.server.getPrimaryServices());
+      services = (await this.gatt(() => this.server.getPrimaryServices())) || [];
     } catch (e) {
       this.trace('DISCOVER', `getPrimaryServices failed: ${e.message}`);
     }
 
-    if (!services.length) {
-      for (const candidate of P.SERVICE_CANDIDATES) {
-        try {
-          const s = await this.gatt(() => this.server.getPrimaryService(candidate));
-          if (s) services.push(s);
-        } catch { /* not present */ }
-      }
+    // Always probe the named candidates too, not only when the bulk call comes
+    // back empty: some Android GATT stacks return a partial list, which would
+    // otherwise hide the vendor service we actually need.
+    const seen = new Set(services.map(s => String(s.uuid).toLowerCase()));
+    for (const candidate of P.SERVICE_CANDIDATES) {
+      try {
+        const extra = await this.gatt(() => this.server.getPrimaryService(candidate));
+        const key = String(extra && extra.uuid).toLowerCase();
+        if (extra && !seen.has(key)) { seen.add(key); services.push(extra); }
+      } catch { /* service not present or blocked */ }
     }
 
-    const found = [];
+    // Build a full inventory first, then choose. Choosing while walking makes a
+    // bad early match impossible to recover from.
+    const inventory = [];
     for (const service of services) {
       let chars = [];
-      try { chars = await this.gatt(() => service.getCharacteristics()); } catch { continue; }
+      try { chars = (await this.gatt(() => service.getCharacteristics())) || []; }
+      catch (e) { inventory.push({ svc: short(service.uuid), err: e.message }); continue; }
+
       for (const c of chars) {
-        found.push(`${service.uuid.slice(4, 8)}/${c.uuid.slice(4, 8)}`);
-        const u = c.uuid.toLowerCase();
-        if (u === P.WRITE_UUID && !this.writeChar) this.writeChar = c;
-        if (u === P.NOTIFY_UUID && !this.notifyChar) this.notifyChar = c;
-      }
-    }
-    this.trace('DISCOVER', `characteristics: ${found.join(' ') || 'none'}`);
-
-    // Fall back to any writable / notifying characteristic on a vendor service.
-    if (!this.writeChar || !this.notifyChar) {
-      for (const service of services) {
-        let chars = [];
-        try { chars = await this.gatt(() => service.getCharacteristics()); } catch { continue; }
-        for (const c of chars) {
-          if (!this.writeChar && (c.properties.write || c.properties.writeWithoutResponse)) this.writeChar = c;
-          if (!this.notifyChar && c.properties.notify) this.notifyChar = c;
-        }
+        const props = c && c.properties ? c.properties : {};
+        inventory.push({
+          svc: short(service.uuid),
+          chr: short(c && c.uuid),
+          notify: !!props.notify, indicate: !!props.indicate,
+          write: !!props.write, writeNR: !!props.writeWithoutResponse,
+          canNotify: canNotify(c), canWrite: canWrite(c),
+          ref: c,
+        });
       }
     }
 
-    if (!this.writeChar || !this.notifyChar) {
-      throw new Error(`Could not find the table's data channel (looked for ${P.WRITE_UUID.slice(4,8)} write / ${P.NOTIFY_UUID.slice(4,8)} notify). Found: ${found.join(' ') || 'nothing'}`);
+    this.inventory = inventory.map(e => {
+      if (e.err) return `${e.svc}: error ${e.err}`;
+      const props = [
+        e.notify && 'notify', e.indicate && 'indicate',
+        e.write && 'write', e.writeNR && 'writeNR',
+      ].filter(Boolean).join(',') || 'none';
+      // Only flag the genuinely odd case: it advertises a capability it cannot
+      // actually perform. A write-only characteristic having no startNotify is
+      // normal and should not look like a fault.
+      const faults = [
+        (e.notify || e.indicate) && !e.canNotify && 'no-startNotify',
+        (e.write || e.writeNR) && !e.canWrite && 'no-write-method',
+      ].filter(Boolean);
+      return `${e.svc}/${e.chr} [${props}]${faults.length ? ' !' + faults.join('!') : ''}`;
+    });
+    this.trace('DISCOVER', `found ${inventory.length}: ${this.inventory.join('  ') || 'nothing'}`);
+
+    const WRITE_SHORT = P.WRITE_UUID.slice(4, 8);
+    const NOTIFY_SHORT = P.NOTIFY_UUID.slice(4, 8);
+
+    // Preference order: the known UUID that works, then any characteristic
+    // whose capabilities fit, matched on the 16-bit short form so a non-standard
+    // base UUID does not hide it.
+    const pickNotify = [
+      e => e.chr === NOTIFY_SHORT && e.canNotify,
+      e => (e.notify || e.indicate) && e.canNotify,
+      e => e.canNotify,
+    ];
+    const pickWrite = [
+      e => e.chr === WRITE_SHORT && e.canWrite,
+      e => (e.writeNR || e.write) && e.canWrite,
+      e => e.canWrite,
+    ];
+
+    const choose = tests => {
+      for (const test of tests) {
+        const hit = inventory.find(e => !e.err && test(e));
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    const n = choose(pickNotify);
+    const w = choose(pickWrite);
+    this.notifyChar = n ? n.ref : null;
+    this.writeChar = w ? w.ref : null;
+
+    if (!this.notifyChar || !this.writeChar) {
+      const detail = this.inventory.join('\n') || 'no services or characteristics were readable';
+      throw new Error(
+        `Could not find the table's data channel.\n\n` +
+        `Wanted: ${WRITE_SHORT} to write, ${NOTIFY_SHORT} to listen.\n` +
+        `${this.writeChar ? '' : 'No usable write characteristic. '}` +
+        `${this.notifyChar ? '' : 'No usable notify characteristic. '}` +
+        `\n\nWhat the device exposes:\n${detail}`);
     }
+
+    this.trace('DISCOVER', `using write=${short(this.writeChar.uuid)} ` +
+      `notify=${short(this.notifyChar.uuid)}` +
+      (this.writeChar === this.notifyChar ? ' (same characteristic)' : ''));
   }
 
   async disconnect() {

@@ -1,5 +1,5 @@
 // Offline shell. Network-first for the app files so updates land, cache as fallback.
-const CACHE = 'drift-studio-v1';
+const CACHE = 'drift-studio-v2';
 const ASSETS = [
   './', './index.html', './app.js', './manifest.webmanifest', './icon.svg',
   './src/protocol.js', './src/convert.js', './src/sources.js',
