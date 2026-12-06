@@ -546,8 +546,11 @@ nav button.on{color:var(--sand)}
         <div class="row between tiny" style="margin-bottom:4px">
           <span class="muted">Frames in / out</span><span class="mono" id="diagCounts">0 / 0</span>
         </div>
-        <div class="row between tiny" style="margin-bottom:10px">
+        <div class="row between tiny" style="margin-bottom:4px">
           <span class="muted">Channel</span><span class="mono" id="diagChan">&mdash;</span>
+        </div>
+        <div class="row between tiny" style="margin-bottom:10px">
+          <span class="muted">Firmware</span><span class="mono" id="diagFirmware">&mdash;</span>
         </div>
         <div class="toggle" style="border-top:0">
           <div><b>Verbose packet log</b><div class="tiny">Record every frame the table sends</div></div>
@@ -880,10 +883,27 @@ function decodeUploadStatus(frame) {
 
 // 0x33 stream: 0x01 begin, 0x03 data (LE16 ids after a 3-byte header), 0x02 end.
 class ImageIdStream {
-  constructor() { this.active = false; this.buffer = []; this.snapshot = null; this.counter = 0; }
+  constructor() { this.active = false; this.buffer = []; this.snapshot = null; this.counter = 0; this.variant = []; }
   ingest(frame) {
     if (!frame || frame.length < 5) return false;
     const cmd = frame[2], subtype = frame[3];
+
+    // Variant streams: a count byte then packed LE16 ids, closed by subtype 2.
+    if (cmd === 0x37 || cmd === 0xb7) {
+      if (subtype === 0x01 && frame.length >= 6) {
+        const count = frame[4];
+        const data = frame.subarray(5, frame.length - 1);
+        const ids = [];
+        for (let i = 0; i < Math.min(count, data.length >> 1); i++) {
+          ids.push(data[i * 2] | (data[i * 2 + 1] << 8));
+        }
+        const before = this.variant.length;
+        for (const id of ids) if (!this.variant.includes(id)) this.variant.push(id);
+        return this.variant.length !== before;
+      }
+      return false;
+    }
+
     if (cmd !== 0x33) return false;
     if (subtype === 0x01) { this.active = true; this.buffer = []; return false; }
     if (subtype === 0x03) {
@@ -918,15 +938,39 @@ const le16 = (buf, i) => buf[i] | (buf[i + 1] << 8);
 
 const RUNSTATE = { 0: 'stopped', 1: 'playing', 2: 'paused' };
 
+const isDigit = b => b >= 0x30 && b <= 0x39;
+
+// Locate the firmware version token, e.g. "A_11_V..." or "A_15_V0.6.59".
+// The original client searched for the literal "A_11"; real tables also report
+// A_15, so the generation digits are matched rather than assumed.
+function findVersionMarker(payload) {
+  for (let i = 0; i + 5 < payload.length; i++) {
+    const c = payload[i];
+    if (c !== 0x41 && c !== 0x42) continue;            // 'A' or 'B'
+    if (payload[i + 1] !== 0x5f) continue;             // '_'
+    if (!isDigit(payload[i + 2]) || !isDigit(payload[i + 3])) continue;
+    if (payload[i + 4] !== 0x5f) continue;             // '_'
+    if (payload[i + 5] !== 0x56) continue;             // 'V'
+    return i;
+  }
+  return -1;
+}
+
+function readAsciiZ(buf, start) {
+  let end = start;
+  while (end < buf.length && buf[end] !== 0x00) end++;
+  return String.fromCharCode(...buf.subarray(start, end)).replace(/[^\x20-\x7e]/g, '');
+}
+
 // 0x35 current state. Field offsets are relative to an "A_11"/"B_11" firmware
 // version marker; empirically derived from packet captures.
 function decodeCurrentState(frame) {
   try {
     if (!frame || frame.length < 8 || frame[2] !== 0x35) return null;
     const payload = frame.subarray(5, frame.length - 1);
-    let vi = findSeq(payload, [0x41, 0x5f, 0x31, 0x31]);           // "A_11"
-    if (vi < 0) vi = findSeq(payload, [0x42, 0x5f, 0x31, 0x31]);   // "B_11"
+    const vi = findVersionMarker(payload);
     if (vi < 20) return null;
+    const firmware = readAsciiZ(payload, vi);
 
     const currentId    = le16(payload, vi - 12);
     const progressA    = le16(payload, vi - 9);
@@ -937,23 +981,46 @@ function decodeCurrentState(frame) {
     const aux2         = le16(payload, vi - 4);
     const progress = (((progressA >> 8) & 0xff) === (playState & 0xff)) ? progressB : progressA;
 
+    // Name sits after FF FF FF plus one byte whose value varies by firmware
+    // (0x4B on some, 0x34 on others), so the byte is skipped rather than matched.
     let name = '';
-    const marker = findSeq(payload, [0xff, 0xff, 0xff, 0x4b]);
-    if (marker >= 0) {
-      const start = marker + 4;
-      let end = start;
-      while (end < payload.length && payload[end] !== 0x00) end++;
-      if (end > start) name = String.fromCharCode(...payload.subarray(start, end)).replace(/[^\x20-\x7e]/g, '');
-    }
+    const marker = findSeq(payload, [0xff, 0xff, 0xff]);
+    if (marker >= 0) name = readAsciiZ(payload, marker + 4);
+
+    // The frame opens with the active colour token, e.g. "writ".
+    const colorToken = readAsciiZ(payload, 0);
 
     const isPlaylist = frame[4] !== 0x00;
     return {
       name, currentId, progress, playState, playStateRaw, aux1, aux2, isPlaylist,
+      firmware, colorToken,
       runState: RUNSTATE[playState] || `unknown(${playState})`,
       pauseBetweenEnabled: isPlaylist ? Boolean(aux1 & 0x0001) : null,
       playlistTrackIndexHint: isPlaylist ? (aux2 & 0x00ff) : null,
     };
   } catch { return null; }
+}
+
+// 0x31 subtype 0x03 is the colour palette: a count, then one entry per colour
+// of null-terminated token + RGB. Reading it means the UI can offer exactly the
+// colours this firmware accepts instead of guessing at token names.
+function decodePalette(frame) {
+  if (!frame || frame.length < 8 || frame[2] !== 0x31) return null;
+  const payload = frame.subarray(3, frame.length - 1);
+  if (payload[0] !== 0x03) return null;
+  const count = payload[2];
+  const out = [];
+  let i = 3;
+  while (i < payload.length && out.length < count) {
+    let end = i;
+    while (end < payload.length && payload[end] !== 0x00) end++;
+    const token = String.fromCharCode(...payload.subarray(i, end));
+    if (end + 3 >= payload.length) break;
+    const r = payload[end + 1], g = payload[end + 2], b = payload[end + 3];
+    if (token) out.push({ token, r, g, b, css: `#${[r, g, b].map(v => v.toString(16).padStart(2, '0')).join('')}` });
+    i = end + 4;
+  }
+  return out.length ? out : null;
 }
 
 // 0x30 subtype 0x03 carries null-terminated ASCII playlist names.
@@ -983,7 +1050,7 @@ function decodePlaylistNames(frame) {
   return out;
 }
 
-return { WRITE_UUID, NOTIFY_UUID, SERVICE_CANDIDATES, CMD, COMMAND_NAMES, hex2, hex4, fromHex, toHex, checksumHex, wrapCommand, encodeLE, STARTUP_PACKET, ACK_PACKET, TOGGLE_PLAY_PAUSE, NEXT_PATTERN, heartbeatReply, startPattern, startDraw, setSpeedRaw, SPEED_RAW_MIN, SPEED_RAW_MAX, speedPercentToRaw, speedRawToPercent, setSpeedPercent, setBrightness, resendColors, resendColorsAsk, setColorToken, setColorRgb, setShufflePatterns, setPauseBetween, createPlaylist, deletePlaylist, startPlaylist, uploadBegin, uploadEnd, deletePattern, UPLOAD_CHUNK_POINTS, normalizePointsForU16, buildUploadDataPacket, chunkPoints, buildUploadSequence, getCommand, commandName, requiresAck, verifyChecksum, FrameReader, decodeUploadStatus, ImageIdStream, RUNSTATE, decodeCurrentState, decodePlaylistNames };
+return { WRITE_UUID, NOTIFY_UUID, SERVICE_CANDIDATES, CMD, COMMAND_NAMES, hex2, hex4, fromHex, toHex, checksumHex, wrapCommand, encodeLE, STARTUP_PACKET, ACK_PACKET, TOGGLE_PLAY_PAUSE, NEXT_PATTERN, heartbeatReply, startPattern, startDraw, setSpeedRaw, SPEED_RAW_MIN, SPEED_RAW_MAX, speedPercentToRaw, speedRawToPercent, setSpeedPercent, setBrightness, resendColors, resendColorsAsk, setColorToken, setColorRgb, setShufflePatterns, setPauseBetween, createPlaylist, deletePlaylist, startPlaylist, uploadBegin, uploadEnd, deletePattern, UPLOAD_CHUNK_POINTS, normalizePointsForU16, buildUploadDataPacket, chunkPoints, buildUploadSequence, getCommand, commandName, requiresAck, verifyChecksum, FrameReader, decodeUploadStatus, ImageIdStream, RUNSTATE, decodeCurrentState, decodePalette, decodePlaylistNames };
 })();
 
 /* ===== src/convert.js ===== */
@@ -2178,6 +2245,7 @@ class DriftTable extends EventTarget {
     this.imageIds = new P.ImageIdStream();
     this.patternIds = [];
     this.playlistNames = [];
+    this.palette = null;
     this.uploadStatusEvents = [];
     this.log = [];
     this.gatingProductive = null;
@@ -2195,6 +2263,13 @@ class DriftTable extends EventTarget {
   emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); }
 
   trace(kind, message) {
+    const last = this.log[this.log.length - 1];
+    if (last && last.kind === kind && last.message === message) {
+      last.repeat = (last.repeat || 1) + 1;
+      last.t = Date.now();
+      this.emit('trace', last);
+      return;
+    }
     const entry = { t: Date.now(), kind, message };
     this.log.push(entry);
     if (this.log.length > 1200) this.log.splice(0, 400);
@@ -2430,7 +2505,8 @@ class DriftTable extends EventTarget {
     this.lastRxAt = Date.now();
     const cmd = P.getCommand(frame);
 
-    if (this.verbose && cmd !== P.CMD.HEARTBEAT) {
+    const uploadRelevant = cmd === P.CMD.UPLOAD || cmd === 0x34 || cmd === 0xb4 || cmd === 0xb0;
+    if ((this.verbose || uploadRelevant) && cmd !== P.CMD.HEARTBEAT) {
       this.trace('RX', `${P.commandName(frame)} ${P.toHex(frame)}`);
     }
 
@@ -2441,9 +2517,9 @@ class DriftTable extends EventTarget {
 
     // Auto-ACK, rate limited. State frames ask for an ACK and an ACK can prompt
     // another state frame, so an unthrottled responder can feed back on itself.
-    if (P.requiresAck(frame)) {
+    if (P.requiresAck(frame) && !this._uploadActive) {
       const now = Date.now();
-      if (now - this._lastAutoAck >= 80) {
+      if (now - this._lastAutoAck >= 1200) {
         this._lastAutoAck = now;
         this.send(P.ACK_PACKET).catch(() => {});
       }
@@ -2451,6 +2527,18 @@ class DriftTable extends EventTarget {
 
     if (cmd === P.CMD.INIT_COMPLETE) {
       if (!this.initComplete) { this.initComplete = true; this.trace('RX', 'init complete'); }
+      return;
+    }
+
+    if (cmd === P.CMD.IMAGE_IDS_37 || cmd === P.CMD.IMAGE_IDS_B7) {
+      if (this.imageIds.ingest(frame)) {
+        const merged = [...new Set([...this.patternIds, ...this.imageIds.variant])].sort((a, b) => a - b);
+        if (merged.join() !== this.patternIds.join()) {
+          this.patternIds = merged;
+          this.trace('RX', `pattern ids incl. variant stream: [${merged.join(',')}]`);
+          this.emit('patterns', { ids: this.patternIds });
+        }
+      }
       return;
     }
 
@@ -2480,6 +2568,16 @@ class DriftTable extends EventTarget {
         if (this.stateDecodeFailures <= 3) {
           this.trace('STATE', `undecodable 0x35 (${frame.length}B) ${P.toHex(frame)}`);
         }
+      }
+      return;
+    }
+
+    if (cmd === P.CMD.COLORS) {
+      const palette = P.decodePalette(frame);
+      if (palette) {
+        this.palette = palette;
+        this.trace('RX', `palette: ${palette.map(c => c.token).join(',')}`);
+        this.emit('palette', { palette });
       }
       return;
     }
@@ -2734,7 +2832,7 @@ const { DriftTable, TIMING } = BLE;
 
 
 
-const BUILD = '20261206-2033';
+const BUILD = '20261206-2048';
 const $ = sel => document.querySelector(sel);
 const $$ = sel => Array.from(document.querySelectorAll(sel));
 const fmt = n => n.toLocaleString();
@@ -2922,7 +3020,8 @@ function renderLog() {
   const box = $('#logBox');
   const lines = table.log.slice(-250).map(e => {
     const t = new Date(e.t).toLocaleTimeString([], { hour12: false });
-    return `${t} ${e.kind.padEnd(9)} ${e.message}`;
+    const rep = e.repeat > 1 ? ` (x${e.repeat})` : '';
+    return `${t} ${e.kind.padEnd(9)} ${e.message}${rep}`;
   });
   box.textContent = lines.join('\n') || 'Nothing yet.';
   box.scrollTop = box.scrollHeight;
@@ -2948,6 +3047,8 @@ table.addEventListener('state', e => {
   if (rec?.sourceName && rec.sourceName !== rec.name) bits.push(rec.sourceName);
   $('#npSub').textContent = bits.join(' · ');
   $('#npState').textContent = s.runState;
+  if (s.colorToken) markActiveSwatch(s.colorToken);
+  if (s.firmware) $('#diagFirmware').textContent = s.firmware;
 
   $('#playIcon').innerHTML = s.playState === 1
     ? '<path d="M6 5h4v14H6zm8 0h4v14h-4z"/>'
@@ -3023,24 +3124,41 @@ bindSlider('#bri', '#briVal', v => `${v}%`, async v => {
 
 // ---------------------------------------------------------------- colour
 
-const COLOR_TOKENS = [
-  ['red', '#d8503c'], ['gree', '#5fb356'], ['blue', '#4a7fd4'],
-  ['yell', '#e0c04a'], ['cyan', '#4fb8c4'], ['mage', '#c45bb0'],
-  ['whit', '#f0e8da'], ['oran', '#e0893c'],
+// Placeholder palette, replaced as soon as the table reports its own. Firmware
+// only accepts the tokens it advertises, so guessing extra ones silently fails.
+const FALLBACK_PALETTE = [
+  { token: 'writ', css: '#f0e8da' }, { token: 'red', css: '#d8503c' },
+  { token: 'gree', css: '#5fb356' }, { token: 'blue', css: '#4a7fd4' },
+  { token: 'oran', css: '#e0893c' },
 ];
 const swWrap = $('#swatches');
-for (const [token, css] of COLOR_TOKENS) {
-  const b = document.createElement('button');
-  b.className = 'swatch';
-  b.style.background = css;
-  b.title = token;
-  b.disabled = true;
-  b.addEventListener('click', async () => {
-    $$('#swatches .swatch').forEach(s => s.classList.remove('on'));
-    b.classList.add('on');
-    try { await table.setColorToken(token); } catch (e) { toast(e.message, true); }
-  });
-  swWrap.appendChild(b);
+
+function renderSwatches(palette) {
+  swWrap.innerHTML = '';
+  for (const c of palette) {
+    const b = document.createElement('button');
+    b.className = 'swatch';
+    b.style.background = c.css;
+    b.title = c.token;
+    b.dataset.token = c.token;
+    b.disabled = !table.connected;
+    b.addEventListener('click', async () => {
+      $$('#swatches .swatch').forEach(s => s.classList.remove('on'));
+      b.classList.add('on');
+      try { await table.setColorToken(c.token); } catch (e) { toast(e.message, true); }
+    });
+    swWrap.appendChild(b);
+  }
+}
+renderSwatches(FALLBACK_PALETTE);
+
+table.addEventListener('palette', e => {
+  renderSwatches(e.detail.palette);
+  if (table.state?.colorToken) markActiveSwatch(table.state.colorToken);
+});
+
+function markActiveSwatch(token) {
+  $$('#swatches .swatch').forEach(s => s.classList.toggle('on', s.dataset.token === token));
 }
 $('#btnColorRgb').addEventListener('click', async () => {
   const hex = $('#colorPick').value;
