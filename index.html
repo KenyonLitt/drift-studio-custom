@@ -557,6 +557,18 @@ nav button.on{color:var(--sand)}
       </div>
 
       <div class="card">
+        <h2>Build</h2>
+        <div class="row between tiny" style="margin-bottom:12px">
+          <span class="muted">Version</span><span class="mono" id="buildStamp">&mdash;</span>
+        </div>
+        <div class="note">If a fix I sent you does not seem to have landed, the phone is most
+        likely still running cached code. This clears the service worker, the offline cache and
+        the browser cache, then reloads.</div>
+        <div class="gap"></div>
+        <button class="btn full" id="btnForceUpdate">Force update</button>
+      </div>
+
+      <div class="card">
         <h2>About</h2>
         <div class="note">
           Unofficial controller for HoMedics Drift / Sandscape tables, built on the
@@ -600,6 +612,3152 @@ nav button.on{color:var(--sand)}
     </div>
   </div>
 </div>
-<script type="module" src="app.js"></script>
+<script type="module">
+/* ===== src/protocol.js ===== */
+const P = (() => {
+// Drift sand table wire protocol.
+// Ported from drift_protocol.py / ble_drift_client.py (reverse-engineered HoMedics Drift BLE).
+// Frame layout: 7B | total_length | command | payload... | checksum(sum of all prior bytes & 0xFF)
+
+const WRITE_UUID  = '0000ffe9-0000-1000-8000-00805f9b34fb';
+const NOTIFY_UUID = '0000ffe4-0000-1000-8000-00805f9b34fb';
+
+// Services that may expose the characteristics above. Web Bluetooth only reveals
+// services named up front, so we ask for every plausible candidate.
+const SERVICE_CANDIDATES = [
+  0xffe5, 0xffe0, 0xffe9, 0xffe4, 0xfff0, 0xffb0, 0xff00, 0xffe1,
+  '0000ffe5-0000-1000-8000-00805f9b34fb',
+  '0000ffe0-0000-1000-8000-00805f9b34fb',
+  '0000fff0-0000-1000-8000-00805f9b34fb',
+  'generic_access', 'device_information',
+];
+
+const CMD = {
+  UPLOAD: 0x13, START: 0x14, PLAYLIST: 0x10, LEGACY: 0x11,
+  PLAYLISTS: 0x30, COLORS: 0x31, CONFIG: 0x32, IMAGE_IDS: 0x33,
+  IMAGE_IDS_34: 0x34, CURRENT_STATE: 0x35, COLLECTIONS: 0x36,
+  IMAGE_IDS_37: 0x37, INIT_COMPLETE: 0x4f, HEARTBEAT: 0x50,
+  UPLOAD_DATA_LEGACY: 0x52, UPLOAD_DATA: 0x53,
+  UPLOAD_STATUS_B4: 0xb4, IMAGE_IDS_B7: 0xb7, UPLOAD_DATA_FIRST: 0xd3,
+};
+
+const COMMAND_NAMES = {
+  0x13:'UPLOAD', 0x14:'START', 0x30:'PLAYLISTS', 0x31:'COLORS', 0x32:'CONFIG',
+  0x33:'IMAGE_IDS', 0x34:'IMAGE_IDS_VARIANT_34', 0x35:'CURRENT_STATE',
+  0x36:'COLLECTIONS', 0x37:'IMAGE_IDS_VARIANT_37', 0x4f:'INIT_COMPLETE',
+  0x50:'HEARTBEAT', 0x52:'UPLOAD_DATA_LEGACY', 0x53:'UPLOAD_DATA',
+  0xb4:'UPLOAD_STATUS_B4', 0xb7:'IMAGE_IDS_VARIANT_B7', 0xd3:'UPLOAD_DATA_FIRST',
+};
+
+const ACK_COMMANDS = new Set([0x30, 0x31, 0x32, 0x33, 0x35, 0x36]);
+
+const hex2 = v => (v & 0xff).toString(16).toUpperCase().padStart(2, '0');
+const hex4 = v => (v & 0xffff).toString(16).toUpperCase().padStart(4, '0');
+
+function fromHex(hex) {
+  const clean = hex.replace(/\s+/g, '');
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.substr(i * 2, 2), 16);
+  return out;
+}
+
+function toHex(bytes) {
+  return Array.from(bytes, b => hex2(b)).join('');
+}
+
+function checksumHex(packetHex) {
+  let total = 0;
+  for (let i = 0; i < packetHex.length; i += 2) total += parseInt(packetHex.substr(i, 2), 16);
+  return hex2(total & 0xff);
+}
+
+// length byte == total frame length (payload + 4)
+function wrapCommand(command, payloadHex = '') {
+  if (payloadHex.length % 2 !== 0) throw new Error('payloadHex must have an even length');
+  const length = payloadHex.length / 2 + 4;
+  if (length > 0xff) throw new Error(`frame too long: ${length}`);
+  let hex = '7B' + hex2(length) + hex2(command) + payloadHex;
+  return fromHex(hex + checksumHex(hex));
+}
+
+function encodeLE(value, sizeBytes) {
+  if (sizeBytes <= 0) throw new Error('sizeBytes must be positive');
+  if (value < 0) throw new Error('value must be non-negative');
+  const max = Math.pow(2, sizeBytes * 8) - 1;
+  if (value > max) throw new Error(`value ${value} does not fit in ${sizeBytes} bytes`);
+  let hex = '';
+  for (let i = 0; i < sizeBytes; i++) hex += hex2(Math.floor(value / Math.pow(2, 8 * i)) & 0xff);
+  return hex;
+}
+
+// ---------------------------------------------------------------- fixed frames
+
+const STARTUP_PACKET    = fromHex('7B06500201D4');
+const ACK_PACKET        = fromHex('7B04D04F');
+const TOGGLE_PLAY_PAUSE = fromHex('7B05140397');
+const NEXT_PATTERN      = fromHex('7B05140498');
+
+// Reply to a 0x50 heartbeat. Byte-identical to STARTUP_PACKET.
+const heartbeatReply = () => wrapCommand(0x50, '0201');
+
+// ---------------------------------------------------------------- control
+
+const startPattern = id => wrapCommand(0x14, '01' + encodeLE(id, 2));
+
+// NOTE: byte-identical to setPauseBetween(false). The native client sends this
+// right after startPattern to kick drawing; subtype 0x0B appears to do double duty.
+const startDraw = () => wrapCommand(0x14, '0B00');
+
+function setSpeedRaw(raw) {
+  if (raw < 0 || raw > 255) throw new Error('speed must be 0-255');
+  return wrapCommand(0x14, '06' + hex2(raw));
+}
+
+const SPEED_RAW_MIN = 30;
+const SPEED_RAW_MAX = 75;
+const speedPercentToRaw = pct =>
+  SPEED_RAW_MIN + Math.round((Math.max(0, Math.min(100, pct)) / 100) * (SPEED_RAW_MAX - SPEED_RAW_MIN));
+const speedRawToPercent = raw =>
+  Math.round(((Math.max(SPEED_RAW_MIN, Math.min(SPEED_RAW_MAX, raw)) - SPEED_RAW_MIN) /
+    (SPEED_RAW_MAX - SPEED_RAW_MIN)) * 100);
+const setSpeedPercent = pct => setSpeedRaw(speedPercentToRaw(pct));
+
+function setBrightness(pct) {
+  if (pct < 0 || pct > 100) throw new Error('brightness must be 0-100');
+  return wrapCommand(0x11, '04000F0000' + hex2(pct));
+}
+
+const resendColors    = () => wrapCommand(0x11, '05');
+const resendColorsAsk = () => wrapCommand(0x91, '05');
+
+function setColorToken(token) {
+  const t = String(token).trim();
+  if (!t) throw new Error('color token cannot be empty');
+  if (t.length > 4) throw new Error('color token must be 1-4 ASCII chars');
+  let hex = '';
+  for (const ch of t) {
+    const code = ch.charCodeAt(0);
+    if (code > 0x7f) throw new Error('color token must be ASCII');
+    hex += hex2(code);
+  }
+  return wrapCommand(0x14, '0D' + hex + '00');
+}
+
+function setColorRgb(r, g, b) {
+  for (const [v, n] of [[r,'red'],[g,'green'],[b,'blue']]) {
+    if (v < 0 || v > 255) throw new Error(`${n} must be 0-255`);
+  }
+  return wrapCommand(0x14, '08' + '01' + hex2(r) + hex2(g) + hex2(b));
+}
+
+const setShufflePatterns = on => wrapCommand(0x14, '0A' + (on ? '01' : '00'));
+const setPauseBetween    = on => wrapCommand(0x14, '0B' + (on ? '01' : '00'));
+
+// ---------------------------------------------------------------- playlists
+
+function asciiZ(name) {
+  let hex = '';
+  for (const ch of name) {
+    const code = ch.charCodeAt(0);
+    if (code > 0x7f) throw new Error('playlist name must be ASCII');
+    hex += hex2(code);
+  }
+  return hex + '00';
+}
+
+function createPlaylist(name, patternIds) {
+  if (!name) throw new Error('playlist name cannot be empty');
+  if (!patternIds || !patternIds.length) throw new Error('playlist needs at least one pattern');
+  if (patternIds.length > 255) throw new Error('playlist supports at most 255 patterns');
+  let payload = '01' + asciiZ(name) + hex2(patternIds.length);
+  for (const id of patternIds) {
+    if (id < 0 || id > 0xffff) throw new Error(`pattern id ${id} out of range`);
+    payload += encodeLE(id, 2);
+  }
+  return wrapCommand(0x10, payload);
+}
+
+const deletePlaylist = name => wrapCommand(0x10, '02' + asciiZ(name));
+const startPlaylist  = name => wrapCommand(0x10, '08' + asciiZ(name));
+
+// ---------------------------------------------------------------- upload
+
+const uploadBegin = (patternId, packetCount) =>
+  wrapCommand(0x13, '01' + encodeLE(patternId, 2) + encodeLE(packetCount, 4));
+const uploadEnd = (patternId, packetCount) =>
+  wrapCommand(0x13, '02' + encodeLE(patternId, 2) + encodeLE(packetCount, 4));
+const deletePattern = patternId =>
+  wrapCommand(0x13, '03' + '01' + encodeLE(patternId, 2));
+
+const UPLOAD_CHUNK_POINTS = 40;
+const clampU16 = v => (v < 0 ? 0 : v > 0xffff ? 0xffff : v);
+
+// The native app's mode16 path divides angle by 6 (0.006 deg quantum, cyclic)
+// and radius by 2 (0..100000 -> 0..50000).
+function normalizePointsForU16(points) {
+  const out = [];
+  for (const [angle, radius] of points) {
+    const a = ((Math.floor(angle / 6) % 0x10000) + 0x10000) % 0x10000;
+    out.push([a, clampU16(Math.floor(radius / 2))]);
+  }
+  return out;
+}
+
+function buildUploadDataPacket(packetNumber, points, command = 0x53) {
+  let payload = '01' + hex2(points.length) + encodeLE(packetNumber, 2);
+  for (const [angle, radius] of points) {
+    payload += encodeLE(clampU16(angle), 2) + encodeLE(clampU16(radius), 2);
+  }
+  return wrapCommand(command, payload);
+}
+
+function chunkPoints(points, size = UPLOAD_CHUNK_POINTS) {
+  const out = [];
+  for (let i = 0; i < points.length; i += size) out.push(points.slice(i, i + size));
+  return out;
+}
+
+function buildUploadSequence(patternId, points) {
+  const chunks = chunkPoints(normalizePointsForU16(points));
+  const frames = [uploadBegin(patternId, chunks.length)];
+  chunks.forEach((chunk, i) => frames.push(buildUploadDataPacket(i + 1, chunk, 0x53)));
+  frames.push(uploadEnd(patternId, chunks.length));
+  return { frames, packetCount: chunks.length };
+}
+
+// ---------------------------------------------------------------- inbound
+
+const getCommand = p => (p && p.length >= 3 ? p[2] : null);
+const commandName = p => {
+  const c = getCommand(p);
+  return c === null ? 'UNKNOWN' : (COMMAND_NAMES[c] || `UNKNOWN_0x${hex2(c)}`);
+};
+const requiresAck = p => ACK_COMMANDS.has(getCommand(p));
+
+function verifyChecksum(frame) {
+  if (!frame || frame.length < 4) return false;
+  let total = 0;
+  for (let i = 0; i < frame.length - 1; i++) total += frame[i];
+  return (total & 0xff) === frame[frame.length - 1];
+}
+
+// Tolerant frame splitter: notifications usually arrive whole, but this copes
+// with coalesced or fragmented deliveries on small MTUs.
+class FrameReader {
+  constructor() { this.buf = []; }
+  push(bytes) {
+    for (const b of bytes) this.buf.push(b);
+    const frames = [];
+    while (this.buf.length >= 2) {
+      if (this.buf[0] !== 0x7b) { this.buf.shift(); continue; }
+      const len = this.buf[1];
+      if (len < 4) { this.buf.shift(); continue; }
+      if (this.buf.length < len) break;
+      frames.push(new Uint8Array(this.buf.slice(0, len)));
+      this.buf.splice(0, len);
+    }
+    if (this.buf.length > 4096) this.buf = [];
+    return frames;
+  }
+}
+
+// 0x34 / 0xB4 compact upload status callbacks: subtype + LE16 pattern id.
+function decodeUploadStatus(frame) {
+  if (!frame || frame.length < 7) return null;
+  const cmd = getCommand(frame);
+  if (cmd !== 0xb4 && cmd !== 0x34) return null;
+  const payload = frame.subarray(3, frame.length - 1);
+  if (payload.length !== 3) return null;
+  const subtype = payload[0];
+  if (cmd === 0x34 && subtype !== 0x02 && subtype !== 0x03) return null;
+  if (cmd === 0xb4 && ![0x01, 0x02, 0x03].includes(subtype)) return null;
+  return { cmd, subtype, patternId: payload[1] | (payload[2] << 8) };
+}
+
+// 0x33 stream: 0x01 begin, 0x03 data (LE16 ids after a 3-byte header), 0x02 end.
+class ImageIdStream {
+  constructor() { this.active = false; this.buffer = []; this.snapshot = null; this.counter = 0; }
+  ingest(frame) {
+    if (!frame || frame.length < 5) return false;
+    const cmd = frame[2], subtype = frame[3];
+    if (cmd !== 0x33) return false;
+    if (subtype === 0x01) { this.active = true; this.buffer = []; return false; }
+    if (subtype === 0x03) {
+      if (!this.active) { this.active = true; this.buffer = []; }
+      const payload = frame.subarray(3, frame.length - 1);
+      if (payload.length < 3) return false;
+      const data = payload.subarray(3);
+      for (let i = 0; i + 1 < data.length; i += 2) this.buffer.push(data[i] | (data[i + 1] << 8));
+      return false;
+    }
+    if (subtype === 0x02) {
+      if (this.active) {
+        const seen = new Set(), deduped = [];
+        for (const id of this.buffer) { if (!seen.has(id)) { seen.add(id); deduped.push(id); } }
+        this.snapshot = deduped; this.counter++;
+      }
+      this.active = false; this.buffer = [];
+      return true;
+    }
+    return false;
+  }
+}
+
+const findSeq = (hay, needle, from = 0) => {
+  outer: for (let i = from; i <= hay.length - needle.length; i++) {
+    for (let j = 0; j < needle.length; j++) if (hay[i + j] !== needle[j]) continue outer;
+    return i;
+  }
+  return -1;
+};
+const le16 = (buf, i) => buf[i] | (buf[i + 1] << 8);
+
+const RUNSTATE = { 0: 'stopped', 1: 'playing', 2: 'paused' };
+
+// 0x35 current state. Field offsets are relative to an "A_11"/"B_11" firmware
+// version marker; empirically derived from packet captures.
+function decodeCurrentState(frame) {
+  try {
+    if (!frame || frame.length < 8 || frame[2] !== 0x35) return null;
+    const payload = frame.subarray(5, frame.length - 1);
+    let vi = findSeq(payload, [0x41, 0x5f, 0x31, 0x31]);           // "A_11"
+    if (vi < 0) vi = findSeq(payload, [0x42, 0x5f, 0x31, 0x31]);   // "B_11"
+    if (vi < 20) return null;
+
+    const currentId    = le16(payload, vi - 12);
+    const progressA    = le16(payload, vi - 9);
+    const progressB    = le16(payload, vi - 10);
+    const playStateRaw = le16(payload, vi - 8);
+    const playState    = playStateRaw & 0x00ff;
+    const aux1         = le16(payload, vi - 6);
+    const aux2         = le16(payload, vi - 4);
+    const progress = (((progressA >> 8) & 0xff) === (playState & 0xff)) ? progressB : progressA;
+
+    let name = '';
+    const marker = findSeq(payload, [0xff, 0xff, 0xff, 0x4b]);
+    if (marker >= 0) {
+      const start = marker + 4;
+      let end = start;
+      while (end < payload.length && payload[end] !== 0x00) end++;
+      if (end > start) name = String.fromCharCode(...payload.subarray(start, end)).replace(/[^\x20-\x7e]/g, '');
+    }
+
+    const isPlaylist = frame[4] !== 0x00;
+    return {
+      name, currentId, progress, playState, playStateRaw, aux1, aux2, isPlaylist,
+      runState: RUNSTATE[playState] || `unknown(${playState})`,
+      pauseBetweenEnabled: isPlaylist ? Boolean(aux1 & 0x0001) : null,
+      playlistTrackIndexHint: isPlaylist ? (aux2 & 0x00ff) : null,
+    };
+  } catch { return null; }
+}
+
+// 0x30 subtype 0x03 carries null-terminated ASCII playlist names.
+function decodePlaylistNames(frame) {
+  if (!frame || frame.length < 6 || frame[2] !== 0x30) return [];
+  const payload = frame.subarray(3, frame.length - 1);
+  if (!payload.length || payload[0] !== 0x03) return [];
+  const names = [];
+  let run = [];
+  for (let i = 1; i < payload.length; i++) {
+    const v = payload[i];
+    if (v === 0x00) {
+      if (run.length >= 2) {
+        const name = String.fromCharCode(...run).trim();
+        if (name && /[a-zA-Z]/.test(name)) names.push(name);
+      }
+      run = [];
+    } else if (v >= 0x20 && v <= 0x7e) {
+      if (run.length < 64) run.push(v);
+    } else run = [];
+  }
+  const seen = new Set(), out = [];
+  for (const n of names) {
+    const k = n.toLowerCase();
+    if (!seen.has(k)) { seen.add(k); out.push(n); }
+  }
+  return out;
+}
+
+return { WRITE_UUID, NOTIFY_UUID, SERVICE_CANDIDATES, CMD, COMMAND_NAMES, hex2, hex4, fromHex, toHex, checksumHex, wrapCommand, encodeLE, STARTUP_PACKET, ACK_PACKET, TOGGLE_PLAY_PAUSE, NEXT_PATTERN, heartbeatReply, startPattern, startDraw, setSpeedRaw, SPEED_RAW_MIN, SPEED_RAW_MAX, speedPercentToRaw, speedRawToPercent, setSpeedPercent, setBrightness, resendColors, resendColorsAsk, setColorToken, setColorRgb, setShufflePatterns, setPauseBetween, createPlaylist, deletePlaylist, startPlaylist, uploadBegin, uploadEnd, deletePattern, UPLOAD_CHUNK_POINTS, normalizePointsForU16, buildUploadDataPacket, chunkPoints, buildUploadSequence, getCommand, commandName, requiresAck, verifyChecksum, FrameReader, decodeUploadStatus, ImageIdStream, RUNSTATE, decodeCurrentState, decodePlaylistNames };
+})();
+
+/* ===== src/convert.js ===== */
+const C = (() => {
+// Pattern geometry -> Drift upload lane.
+// Ported from convert_theta_rho.py (visual-sync mode) with the same order of operations:
+//   theta -> degrees -> unwrap -> +offset -> optional winding flip
+//   rho   -> normalized*scale -> clamped integer radius
+//   angle -> DP branch solve -> millidegrees
+//
+// Why the DP: the upload lane stores angle as (millidegrees / 6) in a u16, so decoded
+// angles only span [0, 393.216) deg at a 0.006 deg quantum. A point at phi can be
+// encoded as phi, or as phi+360 when phi <= 33.216. Choosing per-point keeps motion
+// continuous and pushes unavoidable seams into the low-radius centre where the sand
+// barely shows them.
+
+const ANGLE_QUANTUM_DEG = 0.006;
+const MAX_DECODED_DEG = (0xffff * 6) / 1000;   // 393.21
+const RHO_MAX_OUT = 100000;
+
+const DEFAULTS = {
+  thetaUnit: 'radians',
+  unwrap: true,
+  thetaOffsetDeg: 60,
+  reverseWinding: true,
+  rhoMode: 'normalized',
+  rhoMaxOut: RHO_MAX_OUT,
+  rhoScale: 1,
+  rhoOffset: 0,
+  rhoClipMin: 0,
+  rhoClipMax: RHO_MAX_OUT,
+  mode: 'visual-sync',
+  centerDeadbandRadius: 800,
+  perimeterSmoothing: true,
+  perimeterThreshold: 0.995,
+  perimeterArcStepDeg: 3,
+  maxPoints: 0,
+};
+
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+function thetaToDegrees(theta, unit) {
+  switch (unit) {
+    case 'radians': return theta * 180 / Math.PI;
+    case 'degrees': return theta;
+    case 'millidegrees': return theta / 1000;
+    case 'turns': return theta * 360;
+    default: throw new Error(`unsupported theta unit: ${unit}`);
+  }
+}
+
+function degreesToThetaUnits(deg, unit) {
+  switch (unit) {
+    case 'radians': return deg * Math.PI / 180;
+    case 'degrees': return deg;
+    case 'millidegrees': return deg * 1000;
+    case 'turns': return deg / 360;
+    default: throw new Error(`unsupported theta unit: ${unit}`);
+  }
+}
+
+const fullTurnForUnit = u => degreesToThetaUnits(360, u);
+
+function shortestThetaDelta(start, end, unit) {
+  const full = fullTurnForUnit(unit), half = full / 2;
+  return ((end - start + half) % full + full) % full - half;
+}
+
+function unwrapDegrees(values) {
+  if (!values.length) return [];
+  const out = [values[0]];
+  for (let i = 1; i < values.length; i++) {
+    let current = values[i];
+    const prev = out[out.length - 1];
+    let delta = current - prev;
+    while (delta > 180) { current -= 360; delta = current - prev; }
+    while (delta < -180) { current += 360; delta = current - prev; }
+    out.push(current);
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------ parsing
+
+const LINE_SPLIT = /[\s,;\t]+/;
+
+function parseThetaRho(text) {
+  const rows = [];
+  let headerIdx = null;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const parts = line.split(LINE_SPLIT).filter(Boolean);
+    if (parts.length < 2) continue;
+
+    if (headerIdx === null && parts.some(p => isNaN(parseFloat(p)))) {
+      const lower = parts.map(p => p.toLowerCase().replace(/[^a-z]/g, ''));
+      const t = lower.findIndex(p => p === 'theta' || p === 'angle' || p === 'a');
+      const r = lower.findIndex(p => p === 'rho' || p === 'radius' || p === 'r');
+      if (t >= 0 && r >= 0) { headerIdx = { t, r }; continue; }
+      continue;
+    }
+    const ti = headerIdx ? headerIdx.t : 0;
+    const ri = headerIdx ? headerIdx.r : 1;
+    const theta = parseFloat(parts[ti]), rho = parseFloat(parts[ri]);
+    if (!isFinite(theta) || !isFinite(rho)) continue;
+    rows.push([theta, rho]);
+  }
+  return rows;
+}
+
+// Distinguish a source theta/rho file from an already-converted Drift upload file.
+function sniffFormat(text) {
+  const rows = parseThetaRho(text);
+  if (!rows.length) return { kind: 'empty', rows };
+  const hasDecimal = /\d\.\d/.test(text);
+  let maxT = 0, maxR = 0;
+  for (const [t, r] of rows) { maxT = Math.max(maxT, Math.abs(t)); maxR = Math.max(maxR, Math.abs(r)); }
+  if (!hasDecimal && maxR > 1.5 && maxT > 400) {
+    return { kind: 'drift-upload', rows, thetaUnit: 'millidegrees', rhoMode: 'absolute', maxR };
+  }
+  let thetaUnit = 'radians';
+  if (maxT > 7000) thetaUnit = 'millidegrees';
+  else if (maxT > 20) thetaUnit = 'degrees';
+  return { kind: 'theta-rho', rows, thetaUnit, rhoMode: maxR > 1.5 ? 'absolute' : 'normalized', maxR };
+}
+
+// ------------------------------------------------------------------ resampling
+
+// Uniform arc-length resample in the unit disc, so decimation does not distort shape.
+function resampleRows(rows, targetCount, thetaUnit) {
+  if (targetCount <= 1 || rows.length <= targetCount) return rows;
+  const xy = rows.map(([t, r]) => {
+    const a = thetaToDegrees(t, thetaUnit) * Math.PI / 180;
+    return [Math.cos(a) * r, Math.sin(a) * r];
+  });
+  const cum = [0];
+  for (let i = 1; i < xy.length; i++) {
+    cum.push(cum[i - 1] + Math.hypot(xy[i][0] - xy[i - 1][0], xy[i][1] - xy[i - 1][1]));
+  }
+  const total = cum[cum.length - 1];
+  if (total <= 0) return rows.slice(0, targetCount);
+
+  const out = [rows[0]];
+  let j = 1;
+  for (let k = 1; k < targetCount - 1; k++) {
+    const want = (total * k) / (targetCount - 1);
+    while (j < cum.length - 1 && cum[j] < want) j++;
+    const lo = j - 1, span = cum[j] - cum[lo];
+    const f = span > 0 ? (want - cum[lo]) / span : 0;
+    // Interpolate along theta directly to preserve winding.
+    const t = rows[lo][0] + (rows[j][0] - rows[lo][0]) * f;
+    const r = rows[lo][1] + (rows[j][1] - rows[lo][1]) * f;
+    out.push([t, r]);
+  }
+  out.push(rows[rows.length - 1]);
+  return out;
+}
+
+// ------------------------------------------------------------------ perimeter arcs
+
+function smoothPerimeterJumps(rows, { thetaUnit, rhoMode, perimeterThreshold, maxArcStepDeg }) {
+  if (rows.length < 2) return { rows, smoothedEdges: 0, insertedPoints: 0 };
+  const stepUnits = Math.abs(degreesToThetaUnits(maxArcStepDeg, thetaUnit));
+  if (stepUnits <= 0) return { rows, smoothedEdges: 0, insertedPoints: 0 };
+
+  let cutoff;
+  if (rhoMode === 'normalized') cutoff = clamp(perimeterThreshold, 0, 1);
+  else cutoff = Math.max(...rows.map(r => r[1])) * clamp(perimeterThreshold, 0, 1);
+
+  const out = [rows[0]];
+  let smoothedEdges = 0, insertedPoints = 0;
+  for (let i = 1; i < rows.length; i++) {
+    const [tp, rp] = rows[i - 1], [tc, rc] = rows[i];
+    if (rp >= cutoff && rc >= cutoff) {
+      const delta = shortestThetaDelta(tp, tc, thetaUnit);
+      const steps = Math.floor(Math.abs(delta) / stepUnits);
+      if (steps > 0) {
+        smoothedEdges++;
+        for (let s = 1; s <= steps; s++) {
+          const f = s / (steps + 1);
+          out.push([tp + delta * f, rp + (rc - rp) * f]);
+        }
+        insertedPoints += steps;
+      }
+    }
+    out.push(rows[i]);
+  }
+  return { rows: out, smoothedEdges, insertedPoints };
+}
+
+// ------------------------------------------------------------------ angle solver
+
+function visualSyncAngles(thetasDeg, radiusValues, rhoMaxOut, branchSwitchMaxRadius) {
+  if (!thetasDeg.length) return { q: [], branchSwitches: 0, worstSwitchRadius: 0 };
+
+  const qPerDeg = 1000 / 6;
+  const normDenom = rhoMaxOut > 0 ? rhoMaxOut : 1;
+
+  const candidates = thetasDeg.map(theta => {
+    let phi = theta % 360;
+    if (phi < 0) phi += 360;
+    const q0 = Math.round(phi * qPerDeg);
+    const row = [q0];
+    if (phi <= MAX_DECODED_DEG - 360) {
+      const q1 = Math.round((phi + 360) * qPerDeg);
+      if (q1 >= 0 && q1 <= 0xffff && q1 !== q0) row.push(q1);
+    }
+    return row;
+  });
+
+  const costs = [new Array(candidates[0].length).fill(0)];
+  const prevChoice = [new Array(candidates[0].length).fill(-1)];
+
+  for (let i = 1; i < candidates.length; i++) {
+    const curr = new Array(candidates[i].length).fill(Infinity);
+    const prevIdx = new Array(candidates[i].length).fill(-1);
+
+    const rAvg = (radiusValues[i - 1] + radiusValues[i]) / 2;
+    const rNorm = clamp(rAvg / normDenom, 0, 1);
+    const jumpWeight = 0.05 + Math.pow(rNorm, 1.7);
+    const branchChangePenalty = rAvg <= branchSwitchMaxRadius ? 0 : 900 + rNorm * 4200;
+
+    for (let j = 0; j < candidates[i].length; j++) {
+      const q = candidates[i][j];
+      let bestCost = Infinity, bestK = -1;
+      for (let k = 0; k < candidates[i - 1].length; k++) {
+        let transition = Math.abs(q - candidates[i - 1][k]) * jumpWeight;
+        if (k !== j) transition += branchChangePenalty;
+        const total = costs[i - 1][k] + transition;
+        if (total < bestCost) { bestCost = total; bestK = k; }
+      }
+      curr[j] = bestCost; prevIdx[j] = bestK;
+    }
+    costs.push(curr); prevChoice.push(prevIdx);
+  }
+
+  const endRow = costs[costs.length - 1];
+  let endJ = 0;
+  for (let j = 1; j < endRow.length; j++) if (endRow[j] < endRow[endJ]) endJ = j;
+
+  const chosen = new Array(candidates.length).fill(0);
+  let j = endJ;
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    chosen[i] = candidates[i][j];
+    if (i > 0) j = prevChoice[i][j];
+  }
+
+  let branchSwitches = 0, worstSwitchRadius = 0;
+  for (let i = 1; i < chosen.length; i++) {
+    const pb = candidates[i - 1].length > 1 ? candidates[i - 1].indexOf(chosen[i - 1]) : 0;
+    const cb = candidates[i].length > 1 ? candidates[i].indexOf(chosen[i]) : 0;
+    if (pb !== cb) { branchSwitches++; worstSwitchRadius = Math.max(worstSwitchRadius, radiusValues[i]); }
+  }
+  return { q: chosen, branchSwitches, worstSwitchRadius };
+}
+
+// ------------------------------------------------------------------ main entry
+
+function convertRows(inputRows, options = {}) {
+  const o = { ...DEFAULTS, ...options };
+  let rows = inputRows;
+  let smoothedEdges = 0, insertedPoints = 0;
+
+  if (o.maxPoints && rows.length > o.maxPoints) rows = resampleRows(rows, o.maxPoints, o.thetaUnit);
+
+  if (o.perimeterSmoothing) {
+    const r = smoothPerimeterJumps(rows, {
+      thetaUnit: o.thetaUnit, rhoMode: o.rhoMode,
+      perimeterThreshold: o.perimeterThreshold, maxArcStepDeg: o.perimeterArcStepDeg,
+    });
+    rows = r.rows; smoothedEdges = r.smoothedEdges; insertedPoints = r.insertedPoints;
+  }
+
+  let thetasDeg = rows.map(([t]) => thetaToDegrees(t, o.thetaUnit));
+  if (o.unwrap) thetasDeg = unwrapDegrees(thetasDeg);
+  if (o.thetaOffsetDeg) thetasDeg = thetasDeg.map(t => t + o.thetaOffsetDeg);
+  if (o.reverseWinding) thetasDeg = thetasDeg.map(t => -t);
+
+  const radiusValues = [];
+  let rhoClipped = 0;
+  for (const [, rho] of rows) {
+    let work = o.rhoMode === 'normalized' ? clamp(rho, 0, 1) * o.rhoMaxOut : rho;
+    work = work * o.rhoScale + o.rhoOffset;
+    if (work < o.rhoClipMin || work > o.rhoClipMax) rhoClipped++;
+    radiusValues.push(Math.round(clamp(work, o.rhoClipMin, o.rhoClipMax)));
+  }
+
+  let angleOut, branchSwitches = 0, worstSwitchRadius = 0;
+  if (o.mode === 'visual-sync') {
+    const r = visualSyncAngles(thetasDeg, radiusValues, o.rhoMaxOut, o.centerDeadbandRadius);
+    angleOut = r.q.map(q => q * 6);
+    branchSwitches = r.branchSwitches; worstSwitchRadius = r.worstSwitchRadius;
+  } else {
+    angleOut = thetasDeg.map(t => Math.round(t * 1000));
+  }
+
+  // Shift into the uploader's contiguous non-negative window [0, 65535*6].
+  const safeSpan = 0xffff * 6;
+  let shift = 0, wrapUnavoidable = false;
+  if (angleOut.length) {
+    const lo = -Math.min(...angleOut), hi = safeSpan - Math.max(...angleOut);
+    if (lo <= hi) shift = Math.min(Math.max(0, lo), hi);
+    else { shift = Math.max(0, lo); wrapUnavoidable = true; }
+    if (shift !== 0) angleOut = angleOut.map(a => a + shift);
+  }
+
+  const points = angleOut.map((a, i) => [a, radiusValues[i]]);
+
+  // Visual error: chord between the ideal angle and what the lane can encode.
+  let visualErrMaxIn = 0, visualErrMeanIn = 0;
+  if (o.mode === 'visual-sync' && points.length) {
+    const tableRadiusIn = o.tableRadiusIn || 10.5;
+    let total = 0;
+    for (let i = 0; i < points.length; i++) {
+      let ideal = thetasDeg[i] % 360; if (ideal < 0) ideal += 360;
+      const decoded = ((Math.floor(points[i][0] / 6) % 0x10000) * 6) / 1000;
+      const d = ((decoded - ideal + 180) % 360 + 360) % 360 - 180;
+      const rNorm = o.rhoMaxOut > 0 ? points[i][1] / o.rhoMaxOut : 0;
+      const err = 2 * rNorm * Math.sin(Math.abs(d * Math.PI / 180) / 2) * tableRadiusIn;
+      visualErrMaxIn = Math.max(visualErrMaxIn, err);
+      total += err;
+    }
+    visualErrMeanIn = total / points.length;
+  }
+
+  return {
+    points,
+    stats: {
+      inputPoints: inputRows.length, outputPoints: points.length,
+      packetCount: Math.ceil(points.length / 40),
+      branchSwitches, worstSwitchRadius, rhoClipped,
+      smoothedEdges, insertedPoints,
+      thetaShiftApplied: shift, wrapUnavoidable,
+      visualErrMaxIn, visualErrMeanIn,
+    },
+  };
+}
+
+const formatDriftText = points => points.map(([a, r]) => `${a},${r}`).join('\n') + '\n';
+
+return { ANGLE_QUANTUM_DEG, MAX_DECODED_DEG, RHO_MAX_OUT, DEFAULTS, thetaToDegrees, unwrapDegrees, parseThetaRho, sniffFormat, resampleRows, visualSyncAngles, convertRows, formatDriftText };
+})();
+
+/* ===== src/sources.js ===== */
+const S = (() => {
+// Pattern sources: SVG artwork, raster images, and built-in generators.
+// All produce rows of [theta(radians), rho(0..1)] for convert.js.
+
+const TAU = Math.PI * 2;
+
+// ------------------------------------------------------------------ SVG
+// Browser-native sampling: getPointAtLength does the curve maths for us, so
+// every path command (arcs, cubics, smooth curves) is handled by the engine.
+
+function splitSubpaths(d) {
+  // Break a 'd' into subpaths so separate shapes never get bridged by a
+  // straight travel line during sampling.
+  const parts = [];
+  const re = /[Mm][^Mm]*/g;
+  let m;
+  let cursor = [0, 0];
+  while ((m = re.exec(d)) !== null) {
+    const seg = m[0].trim();
+    if (!seg) continue;
+    if (seg[0] === 'm' && parts.length) {
+      // Relative moveto continues from the previous subpath's start reference.
+      parts.push({ d: seg, relative: true });
+    } else {
+      parts.push({ d: seg, relative: false });
+    }
+  }
+  if (!parts.length) return [d];
+  // Relative subsequent movetos need absolute context; let the browser resolve
+  // them by keeping the original path when any relative moveto appears.
+  if (parts.some(p => p.relative)) return [d];
+  return parts.map(p => p.d);
+}
+
+function shapeToPathD(el) {
+  const num = (name, dflt = 0) => {
+    const v = parseFloat(el.getAttribute(name));
+    return isFinite(v) ? v : dflt;
+  };
+  switch (el.tagName.toLowerCase()) {
+    case 'path': return el.getAttribute('d') || '';
+    case 'line': return `M${num('x1')},${num('y1')} L${num('x2')},${num('y2')}`;
+    case 'circle': {
+      const cx = num('cx'), cy = num('cy'), r = num('r');
+      if (r <= 0) return '';
+      return `M${cx - r},${cy} A${r},${r} 0 1 0 ${cx + r},${cy} A${r},${r} 0 1 0 ${cx - r},${cy} Z`;
+    }
+    case 'ellipse': {
+      const cx = num('cx'), cy = num('cy'), rx = num('rx'), ry = num('ry');
+      if (rx <= 0 || ry <= 0) return '';
+      return `M${cx - rx},${cy} A${rx},${ry} 0 1 0 ${cx + rx},${cy} A${rx},${ry} 0 1 0 ${cx - rx},${cy} Z`;
+    }
+    case 'rect': {
+      const x = num('x'), y = num('y'), w = num('width'), h = num('height');
+      if (w <= 0 || h <= 0) return '';
+      return `M${x},${y} H${x + w} V${y + h} H${x} Z`;
+    }
+    case 'polygon': case 'polyline': {
+      const pts = (el.getAttribute('points') || '').trim().split(/[\s,]+/).map(Number);
+      if (pts.length < 4) return '';
+      let d = `M${pts[0]},${pts[1]}`;
+      for (let i = 2; i + 1 < pts.length; i += 2) d += ` L${pts[i]},${pts[i + 1]}`;
+      return el.tagName.toLowerCase() === 'polygon' ? d + ' Z' : d;
+    }
+    default: return '';
+  }
+}
+
+function svgToPolylines(svgText, { sampleStep = 1.2, dropDecorative = true } = {}) {
+  if (typeof document === 'undefined') throw new Error('SVG import requires a browser');
+
+  const doc = new DOMParser().parseFromString(svgText, 'image/svg+xml');
+  if (doc.querySelector('parsererror')) throw new Error('could not parse that SVG');
+  const srcSvg = doc.querySelector('svg');
+  if (!srcSvg) throw new Error('no <svg> element found');
+
+  // A hidden, attached SVG so geometry queries resolve.
+  const host = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  host.setAttribute('width', '10'); host.setAttribute('height', '10');
+  host.style.cssText = 'position:absolute;left:-9999px;top:-9999px;opacity:0;pointer-events:none';
+  const vb = srcSvg.getAttribute('viewBox');
+  if (vb) host.setAttribute('viewBox', vb);
+  document.body.appendChild(host);
+
+  const polylines = [];
+  try {
+    const nodes = srcSvg.querySelectorAll('path,line,circle,ellipse,rect,polygon,polyline');
+    for (const el of nodes) {
+      const style = (el.getAttribute('display') || '') + (el.getAttribute('visibility') || '');
+      if (/none|hidden/i.test(style)) continue;
+
+      const d = shapeToPathD(el);
+      if (!d) continue;
+
+      for (const sub of splitSubpaths(d)) {
+        const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        p.setAttribute('d', sub);
+        host.appendChild(p);
+        let len = 0;
+        try { len = p.getTotalLength(); } catch { len = 0; }
+        if (len > 0.01) {
+          const steps = Math.max(2, Math.min(20000, Math.ceil(len / sampleStep)));
+          const pts = [];
+          for (let i = 0; i <= steps; i++) {
+            const pt = p.getPointAtLength((len * i) / steps);
+            pts.push([pt.x, pt.y]);
+          }
+          polylines.push({ pts, length: len });
+        }
+        host.removeChild(p);
+      }
+    }
+  } finally {
+    document.body.removeChild(host);
+  }
+
+  if (!polylines.length) throw new Error('no drawable geometry in that SVG');
+
+  // Their turtle lesson: when one element dominates, the rest are layout
+  // artifacts rather than part of the drawing.
+  if (dropDecorative && polylines.length > 1) {
+    const sorted = [...polylines].sort((a, b) => b.length - a.length);
+    const main = sorted[0].length;
+    const rest = sorted.slice(1).reduce((s, p) => s + p.length, 0);
+    if (main >= rest * 5) return [sorted[0]];
+    return sorted.filter(p => p.length >= main * 0.02);
+  }
+  return polylines;
+}
+
+// Greedy nearest-endpoint chaining, with reversal allowed, so travel moves stay short.
+function stitchPolylines(polylines) {
+  const remaining = polylines.map(p => p.pts.slice());
+  if (!remaining.length) return [];
+  const out = remaining.shift().slice();
+
+  while (remaining.length) {
+    const tail = out[out.length - 1];
+    let best = 0, bestDist = Infinity, bestRev = false;
+    for (let i = 0; i < remaining.length; i++) {
+      const seg = remaining[i];
+      const dStart = Math.hypot(seg[0][0] - tail[0], seg[0][1] - tail[1]);
+      const dEnd = Math.hypot(seg[seg.length - 1][0] - tail[0], seg[seg.length - 1][1] - tail[1]);
+      if (dStart < bestDist) { bestDist = dStart; best = i; bestRev = false; }
+      if (dEnd < bestDist) { bestDist = dEnd; best = i; bestRev = true; }
+    }
+    const seg = remaining.splice(best, 1)[0];
+    out.push(...(bestRev ? seg.reverse() : seg));
+  }
+  return out;
+}
+
+// Cartesian points -> theta/rho about the artwork's own bounding-box centre
+// (not the SVG canvas centre, which is often offset).
+function cartesianToRows(pts, { flipY = true, centerMode = 'bbox' } = {}) {
+  if (!pts.length) return [];
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const [x, y] of pts) {
+    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+  }
+  let cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
+  if (centerMode === 'centroid') {
+    cx = pts.reduce((s, p) => s + p[0], 0) / pts.length;
+    cy = pts.reduce((s, p) => s + p[1], 0) / pts.length;
+  }
+
+  let maxR = 0;
+  const rel = pts.map(([x, y]) => {
+    const dx = x - cx, dy = (flipY ? -(y - cy) : (y - cy));
+    maxR = Math.max(maxR, Math.hypot(dx, dy));
+    return [dx, dy];
+  });
+  if (maxR <= 0) return [[0, 0]];
+
+  const rows = [];
+  let prevTheta = null;
+  for (const [dx, dy] of rel) {
+    let theta = Math.atan2(dy, dx);
+    if (prevTheta !== null) {
+      // Keep the angle continuous so unwrap sees a smooth sequence.
+      while (theta - prevTheta > Math.PI) theta -= TAU;
+      while (theta - prevTheta < -Math.PI) theta += TAU;
+    }
+    prevTheta = theta;
+    rows.push([theta, Math.hypot(dx, dy) / maxR]);
+  }
+  return rows;
+}
+
+function svgToRows(svgText, opts = {}) {
+  const polylines = svgToPolylines(svgText, opts);
+  const stitched = stitchPolylines(polylines);
+  return cartesianToRows(stitched, opts);
+}
+
+// ------------------------------------------------------------------ raster images
+// Amplitude-modulated spiral: a dense spiral whose radius wobbles by local
+// darkness. Standard sand-table halftone; reads well at table scale.
+
+async function imageToRows(blobOrUrl, {
+  turns = 110, amplitude = 0.42, samplesPerTurn = 420, invert = false, gamma = 1,
+} = {}) {
+  if (typeof document === 'undefined') throw new Error('image import requires a browser');
+  const img = await loadImage(blobOrUrl);
+
+  const N = 420;
+  const canvas = document.createElement('canvas');
+  canvas.width = N; canvas.height = N;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, N, N);
+  const scale = Math.min(N / img.width, N / img.height);
+  const w = img.width * scale, h = img.height * scale;
+  ctx.drawImage(img, (N - w) / 2, (N - h) / 2, w, h);
+  const data = ctx.getImageData(0, 0, N, N).data;
+
+  const lum = (x, y) => {
+    const px = Math.max(0, Math.min(N - 1, Math.round(x)));
+    const py = Math.max(0, Math.min(N - 1, Math.round(y)));
+    const i = (py * N + px) * 4;
+    const a = data[i + 3] / 255;
+    const v = (0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]) / 255;
+    const onWhite = v * a + (1 - a);
+    return Math.pow(Math.max(0, Math.min(1, onWhite)), gamma);
+  };
+
+  const total = Math.max(64, Math.round(turns * samplesPerTurn));
+  const rows = [];
+  const waveFreq = samplesPerTurn / 7;   // wobbles per turn
+  for (let i = 0; i <= total; i++) {
+    const f = i / total;
+    const theta = f * turns * TAU;
+    const baseR = f;
+    const px = N / 2 + Math.cos(theta) * baseR * (N / 2 - 1);
+    const py = N / 2 - Math.sin(theta) * baseR * (N / 2 - 1);
+    let dark = 1 - lum(px, py);
+    if (invert) dark = 1 - dark;
+    const wob = Math.sin((i / total) * total * (TAU / waveFreq));
+    const r = baseR + (dark * amplitude * wob) / turns;
+    rows.push([theta, Math.max(0, Math.min(1, r))]);
+  }
+  return rows;
+}
+
+function loadImage(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('could not decode that image'));
+    img.src = typeof src === 'string' ? src : URL.createObjectURL(src);
+  });
+}
+
+// ------------------------------------------------------------------ generators
+
+const sample = (n, fn) => {
+  const rows = [];
+  for (let i = 0; i <= n; i++) rows.push(fn(i / n, i));
+  return rows;
+};
+
+const GENERATORS = {
+  'clear-out': {
+    label: 'Clear (centre out)',
+    desc: 'Tight spiral from the middle to the rim. Wipes the tray flat.',
+    params: { turns: { min: 10, max: 160, value: 70, step: 1, label: 'Turns' } },
+    build: ({ turns }) => sample(turns * 180, f => [f * turns * TAU, f]),
+  },
+  'clear-in': {
+    label: 'Clear (rim in)',
+    desc: 'Same sweep, inward. Good lead-in before a detailed pattern.',
+    params: { turns: { min: 10, max: 160, value: 70, step: 1, label: 'Turns' } },
+    build: ({ turns }) => sample(turns * 180, f => [f * turns * TAU, 1 - f]),
+  },
+  spiral: {
+    label: 'Spiral',
+    desc: 'Adjustable loose spiral.',
+    params: {
+      turns: { min: 2, max: 80, value: 18, step: 1, label: 'Turns' },
+      wobble: { min: 0, max: 0.4, value: 0, step: 0.01, label: 'Wobble' },
+      lobes: { min: 2, max: 24, value: 6, step: 1, label: 'Wobble lobes' },
+    },
+    build: ({ turns, wobble, lobes }) => sample(turns * 240, f => {
+      const th = f * turns * TAU;
+      return [th, Math.max(0, Math.min(1, f + wobble * Math.sin(th * lobes) * f))];
+    }),
+  },
+  rose: {
+    label: 'Rose',
+    desc: 'r = cos(k·θ). Petal count depends on k.',
+    params: {
+      k: { min: 1, max: 16, value: 5, step: 1, label: 'k (petals)' },
+      cycles: { min: 1, max: 40, value: 12, step: 1, label: 'Overlays' },
+      drift: { min: 0, max: 0.5, value: 0.08, step: 0.01, label: 'Drift' },
+    },
+    build: ({ k, cycles, drift }) => sample(cycles * 1400, f => {
+      const th = f * cycles * TAU;
+      const base = Math.abs(Math.cos(k * th));
+      return [th, Math.max(0, Math.min(1, base * (1 - drift) + drift * f))];
+    }),
+  },
+  maurer: {
+    label: 'Maurer rose',
+    desc: 'Straight chords across a rose. Dense, lacy, very sand-friendly.',
+    params: {
+      n: { min: 2, max: 14, value: 6, step: 1, label: 'n' },
+      d: { min: 1, max: 180, value: 71, step: 1, label: 'd (degrees)' },
+      laps: { min: 1, max: 8, value: 2, step: 1, label: 'Laps' },
+    },
+    build: ({ n, d, laps }) => {
+      const rows = [];
+      const steps = 360 * laps;
+      for (let i = 0; i <= steps; i++) {
+        const k = i * d * Math.PI / 180;
+        rows.push([k, Math.abs(Math.sin(n * k))]);
+      }
+      return densify(rows, 10);
+    },
+  },
+  spirograph: {
+    label: 'Spirograph',
+    desc: 'Hypotrochoid. Classic looping geometry.',
+    params: {
+      R: { min: 2, max: 14, value: 7, step: 1, label: 'Outer R' },
+      r: { min: 1, max: 13, value: 3, step: 1, label: 'Inner r' },
+      d: { min: 1, max: 14, value: 5, step: 1, label: 'Pen offset' },
+      laps: { min: 1, max: 40, value: 14, step: 1, label: 'Laps' },
+    },
+    build: ({ R, r, d, laps }) => {
+      const pts = sample(laps * 1200, f => {
+        const t = f * laps * TAU;
+        const k = (R - r) / r;
+        return [(R - r) * Math.cos(t) + d * Math.cos(k * t),
+                (R - r) * Math.sin(t) - d * Math.sin(k * t)];
+      });
+      return cartesianToRows(pts, { flipY: false });
+    },
+  },
+  lissajous: {
+    label: 'Lissajous',
+    desc: 'Two out-of-phase oscillations. Woven ribbon look.',
+    params: {
+      a: { min: 1, max: 16, value: 5, step: 1, label: 'a' },
+      b: { min: 1, max: 16, value: 4, step: 1, label: 'b' },
+      phase: { min: 0, max: 3.14, value: 1.57, step: 0.01, label: 'Phase' },
+      laps: { min: 1, max: 30, value: 8, step: 1, label: 'Laps' },
+    },
+    build: ({ a, b, phase, laps }) => {
+      const pts = sample(laps * 1500, f => {
+        const t = f * laps * TAU;
+        return [Math.sin(a * t + phase), Math.sin(b * t)];
+      });
+      return cartesianToRows(pts, { flipY: false });
+    },
+  },
+  star: {
+    label: 'Star polygon',
+    desc: 'Points joined by skipping round the circle.',
+    params: {
+      points: { min: 5, max: 60, value: 19, step: 1, label: 'Points' },
+      skip: { min: 2, max: 29, value: 9, step: 1, label: 'Skip' },
+      laps: { min: 1, max: 12, value: 3, step: 1, label: 'Repeats' },
+    },
+    build: ({ points, skip, laps }) => {
+      const pts = [];
+      const n = points * laps;
+      for (let i = 0; i <= n; i++) {
+        const a = ((i * skip) % points) / points * TAU;
+        pts.push([Math.cos(a), Math.sin(a)]);
+      }
+      return densify(cartesianToRows(pts, { flipY: false }), 60);
+    },
+  },
+  heart: {
+    label: 'Heart',
+    desc: 'Nested hearts. Reliable crowd-pleaser.',
+    params: { rings: { min: 1, max: 24, value: 9, step: 1, label: 'Rings' } },
+    build: ({ rings }) => {
+      const pts = [];
+      for (let ring = rings; ring >= 1; ring--) {
+        const s = ring / rings;
+        for (let i = 0; i <= 600; i++) {
+          const t = (i / 600) * TAU;
+          const x = 16 * Math.pow(Math.sin(t), 3);
+          const y = 13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t);
+          pts.push([x * s / 17, y * s / 17]);
+        }
+      }
+      return cartesianToRows(pts, { flipY: false });
+    },
+  },
+  moire: {
+    label: 'Moiré rings',
+    desc: 'Offset circles that interfere into bands.',
+    params: {
+      rings: { min: 4, max: 60, value: 26, step: 1, label: 'Rings' },
+      offset: { min: 0, max: 0.5, value: 0.18, step: 0.01, label: 'Offset' },
+    },
+    build: ({ rings, offset }) => {
+      const pts = [];
+      for (let i = 1; i <= rings; i++) {
+        const r = i / rings;
+        const ox = offset * Math.cos(i * 0.7), oy = offset * Math.sin(i * 0.7);
+        for (let j = 0; j <= 500; j++) {
+          const t = (j / 500) * TAU;
+          pts.push([ox + r * Math.cos(t) * (1 - offset), oy + r * Math.sin(t) * (1 - offset)]);
+        }
+      }
+      return cartesianToRows(pts, { flipY: false });
+    },
+  },
+};
+
+// Subdivide long straight hops so the table draws them as deliberate strokes.
+function densify(rows, perSegment) {
+  if (rows.length < 2 || perSegment <= 1) return rows;
+  const out = [rows[0]];
+  for (let i = 1; i < rows.length; i++) {
+    const [t0, r0] = rows[i - 1], [t1, r1] = rows[i];
+    for (let s = 1; s <= perSegment; s++) {
+      const f = s / perSegment;
+      out.push([t0 + (t1 - t0) * f, r0 + (r1 - r0) * f]);
+    }
+  }
+  return out;
+}
+
+function buildGenerator(key, params) {
+  const gen = GENERATORS[key];
+  if (!gen) throw new Error(`unknown generator: ${key}`);
+  const merged = {};
+  for (const [k, def] of Object.entries(gen.params || {})) {
+    merged[k] = params && params[k] !== undefined ? Number(params[k]) : def.value;
+  }
+  return gen.build(merged);
+}
+
+return { svgToPolylines, stitchPolylines, cartesianToRows, svgToRows, imageToRows, GENERATORS, buildGenerator };
+})();
+
+/* ===== src/preview.js ===== */
+const V = (() => {
+// Canvas previews. Two views:
+//   'path' - the stroke the ball will trace, fast, good for thumbnails
+//   'sand' - a height field carved by a rolling ball, then lit, so you can
+//            judge how the finished tray will actually read
+
+function pointsToXY(points, { radiusMax = 100000 } = {}) {
+  const xy = new Float32Array(points.length * 2);
+  for (let i = 0; i < points.length; i++) {
+    // Decode exactly what the table will receive: u16 angle lane, 0.006 deg quantum.
+    const q = (Math.floor(points[i][0] / 6) % 0x10000 + 0x10000) % 0x10000;
+    const a = (q * 6 / 1000) * Math.PI / 180;
+    const r = Math.max(0, Math.min(1, points[i][1] / radiusMax));
+    xy[i * 2] = Math.cos(a) * r;
+    xy[i * 2 + 1] = Math.sin(a) * r;
+  }
+  return xy;
+}
+
+function renderPath(canvas, points, {
+  radiusMax = 100000, stroke = '#2f2a24', background = '#e8ddc8',
+  tray = true, lineWidth = 1, progress = 1,
+} = {}) {
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  const cx = W / 2, cy = H / 2, R = Math.min(W, H) / 2 - 2;
+
+  ctx.clearRect(0, 0, W, H);
+  if (tray) {
+    ctx.beginPath();
+    ctx.arc(cx, cy, R, 0, Math.PI * 2);
+    ctx.fillStyle = background;
+    ctx.fill();
+    ctx.save();
+    ctx.clip();
+  }
+
+  const xy = pointsToXY(points, { radiusMax });
+  const n = Math.max(2, Math.floor((points.length) * Math.max(0, Math.min(1, progress))));
+  ctx.beginPath();
+  for (let i = 0; i < n; i++) {
+    const x = cx + xy[i * 2] * R, y = cy - xy[i * 2 + 1] * R;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.strokeStyle = stroke;
+  ctx.lineWidth = lineWidth;
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.stroke();
+
+  if (tray) {
+    ctx.restore();
+    ctx.beginPath();
+    ctx.arc(cx, cy, R, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(0,0,0,0.25)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+  return { drawn: n, total: points.length };
+}
+
+// ---------------------------------------------------------------- sand relief
+
+function renderSand(canvas, points, {
+  radiusMax = 100000, grid = 0, ballRadius = 0, progress = 1,
+  light = [-0.55, -0.75], sandColor = [226, 208, 176], onProgress = null,
+} = {}) {
+  const W = canvas.width, H = canvas.height;
+  const G = grid || Math.min(520, Math.max(220, Math.min(W, H)));
+  const br = ballRadius || Math.max(2.2, G / 150);
+
+  const height = new Float32Array(G * G);
+  const half = G / 2;
+
+  // Precompute one ball stamp: a carved trough with raised shoulders.
+  const reach = Math.ceil(br * 2.4);
+  const stamp = [];
+  for (let dy = -reach; dy <= reach; dy++) {
+    for (let dx = -reach; dx <= reach; dx++) {
+      const d = Math.hypot(dx, dy);
+      if (d > reach) continue;
+      if (d <= br) {
+        stamp.push([dx, dy, -1, -(1 - Math.pow(d / br, 2)) * 1.0]);
+      } else {
+        const t = (d - br) / (reach - br);
+        stamp.push([dx, dy, 1, Math.pow(1 - t, 1.6) * 0.55]);
+      }
+    }
+  }
+
+  const xy = pointsToXY(points, { radiusMax });
+  const nPts = Math.max(2, Math.floor(points.length * Math.max(0, Math.min(1, progress))));
+
+  // Walk the path at roughly one cell per step so the groove is continuous.
+  let prevX = half + xy[0] * (half - reach);
+  let prevY = half - xy[1] * (half - reach);
+  const applyStamp = (px, py) => {
+    const ix = Math.round(px), iy = Math.round(py);
+    for (let s = 0; s < stamp.length; s++) {
+      const sx = ix + stamp[s][0], sy = iy + stamp[s][1];
+      if (sx < 0 || sy < 0 || sx >= G || sy >= G) continue;
+      const idx = sy * G + sx;
+      if (stamp[s][2] < 0) height[idx] = stamp[s][3];
+      else if (height[idx] < stamp[s][3]) height[idx] = stamp[s][3];
+    }
+  };
+  applyStamp(prevX, prevY);
+
+  for (let i = 1; i < nPts; i++) {
+    const x = half + xy[i * 2] * (half - reach);
+    const y = half - xy[i * 2 + 1] * (half - reach);
+    const dist = Math.hypot(x - prevX, y - prevY);
+    const steps = Math.max(1, Math.ceil(dist));
+    for (let s = 1; s <= steps; s++) {
+      applyStamp(prevX + (x - prevX) * (s / steps), prevY + (y - prevY) * (s / steps));
+    }
+    prevX = x; prevY = y;
+    if (onProgress && (i & 2047) === 0) onProgress(i / nPts);
+  }
+
+  // Light the height field.
+  const img = new ImageData(G, G);
+  const px = img.data;
+  const lx = light[0], ly = light[1];
+  const ln = Math.hypot(lx, ly, 1);
+  const Lx = lx / ln, Ly = ly / ln, Lz = 1 / ln;
+  const scale = G / 44;
+
+  for (let y = 0; y < G; y++) {
+    for (let x = 0; x < G; x++) {
+      const i = y * G + x;
+      const o = i * 4;
+      const dxCell = x - half + 0.5, dyCell = y - half + 0.5;
+      if (Math.hypot(dxCell, dyCell) > half - 1) { px[o + 3] = 0; continue; }
+
+      const hl = height[i - (x > 0 ? 1 : 0)];
+      const hr = height[i + (x < G - 1 ? 1 : 0)];
+      const hu = height[i - (y > 0 ? G : 0)];
+      const hd = height[i + (y < G - 1 ? G : 0)];
+      const gx = (hr - hl) * scale, gy = (hd - hu) * scale;
+
+      const nn = Math.hypot(gx, gy, 1);
+      const diff = Math.max(0, (-gx * Lx - gy * Ly + Lz) / nn);
+      const h = height[i];
+      const ao = 1 + Math.max(-0.45, Math.min(0.2, h * 0.35));
+      const spec = Math.pow(diff, 22) * 0.35;
+      const shade = Math.min(1.35, 0.30 + 0.82 * diff) * ao + spec;
+
+      px[o]     = Math.min(255, sandColor[0] * shade);
+      px[o + 1] = Math.min(255, sandColor[1] * shade);
+      px[o + 2] = Math.min(255, sandColor[2] * shade);
+      px[o + 3] = 255;
+    }
+  }
+
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, W, H);
+  const off = document.createElement('canvas');
+  off.width = G; off.height = G;
+  off.getContext('2d').putImageData(img, 0, 0);
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  const R = Math.min(W, H);
+  ctx.drawImage(off, (W - R) / 2, (H - R) / 2, R, R);
+  ctx.restore();
+
+  // Tray rim.
+  ctx.beginPath();
+  ctx.arc(W / 2, H / 2, R / 2 - 1, 0, Math.PI * 2);
+  ctx.strokeStyle = 'rgba(40,30,18,0.35)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  return { grid: G, points: nPts };
+}
+
+// Small, cheap thumbnail for library tiles.
+function renderThumb(canvas, points, { radiusMax = 100000 } = {}) {
+  return renderPath(canvas, points, {
+    radiusMax, lineWidth: 0.7, stroke: 'rgba(42,36,28,0.85)', background: '#ded2ba',
+  });
+}
+
+return { pointsToXY, renderPath, renderSand, renderThumb };
+})();
+
+/* ===== src/store.js ===== */
+const DB = (() => {
+// Local library. The table only stores numeric pattern slots, so names,
+// thumbnails and geometry live here on the phone (exactly how the native
+// client did it, just in IndexedDB instead of a TSV).
+
+const DB_NAME = 'drift-studio';
+const DB_VERSION = 1;
+const SETTINGS_KEY = 'drift-studio-settings';
+
+const DEFAULT_SETTINGS = {
+  rotationDeg: 60,
+  reverseWinding: true,
+  maxPoints: 24000,
+  perimeterSmoothing: true,
+  previewMode: 'sand',
+  namePrefix: '',
+  lastSpeed: 100,
+  lastBrightness: 60,
+};
+
+let dbPromise = null;
+
+function openDb() {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') return reject(new Error('no IndexedDB'));
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('patterns')) {
+        db.createObjectStore('patterns', { keyPath: 'slot' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('could not open local library'));
+  });
+  return dbPromise;
+}
+
+function tx(storeName, mode, fn) {
+  return openDb().then(db => new Promise((resolve, reject) => {
+    const t = db.transaction(storeName, mode);
+    const store = t.objectStore(storeName);
+    let result;
+    try { result = fn(store); } catch (e) { reject(e); return; }
+    t.oncomplete = () => resolve(result && result.result !== undefined ? result.result : result);
+    t.onerror = () => reject(t.error);
+    t.onabort = () => reject(t.error);
+  }));
+}
+
+async function putPattern(entry) {
+  const record = {
+    slot: entry.slot,
+    name: entry.name || `Pattern ${entry.slot}`,
+    thumb: entry.thumb || null,
+    pointCount: entry.pointCount || 0,
+    packetCount: entry.packetCount || 0,
+    source: entry.source || 'unknown',
+    sourceName: entry.sourceName || '',
+    updated: Date.now(),
+    // Int32Array pairs keep large patterns compact in storage.
+    geometry: entry.geometry || null,
+    settings: entry.settings || null,
+    verified: entry.verified ?? null,
+  };
+  await tx('patterns', 'readwrite', s => s.put(record));
+  return record;
+}
+
+async function getPattern(slot) {
+  return tx('patterns', 'readonly', s => s.get(Number(slot)));
+}
+
+async function allPatterns() {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const out = [];
+    const t = db.transaction('patterns', 'readonly');
+    const cur = t.objectStore('patterns').openCursor();
+    cur.onsuccess = () => {
+      const c = cur.result;
+      if (!c) { resolve(out.sort((a, b) => a.slot - b.slot)); return; }
+      out.push(c.value);
+      c.continue();
+    };
+    cur.onerror = () => reject(cur.error);
+  });
+}
+
+async function deletePatternRecord(slot) {
+  await tx('patterns', 'readwrite', s => s.delete(Number(slot)));
+}
+
+async function renamePattern(slot, name) {
+  const existing = await getPattern(slot);
+  if (!existing) return putPattern({ slot: Number(slot), name });
+  existing.name = name;
+  existing.updated = Date.now();
+  await tx('patterns', 'readwrite', s => s.put(existing));
+  return existing;
+}
+
+function packGeometry(points) {
+  const a = new Int32Array(points.length * 2);
+  for (let i = 0; i < points.length; i++) { a[i * 2] = points[i][0]; a[i * 2 + 1] = points[i][1]; }
+  return a;
+}
+
+function unpackGeometry(arr) {
+  if (!arr) return null;
+  const a = arr instanceof Int32Array ? arr : new Int32Array(arr);
+  const out = new Array(a.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = [a[i * 2], a[i * 2 + 1]];
+  return out;
+}
+
+// Settings are small; localStorage is fine and survives without IndexedDB.
+function loadSettings() {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    if (!raw) return { ...DEFAULT_SETTINGS };
+    return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+  } catch { return { ...DEFAULT_SETTINGS }; }
+}
+
+function saveSettings(settings) {
+  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch {}
+}
+
+async function exportLibrary() {
+  const patterns = await allPatterns();
+  return {
+    format: 'drift-studio-library',
+    version: 1,
+    exported: new Date().toISOString(),
+    settings: loadSettings(),
+    patterns: patterns.map(p => ({
+      slot: p.slot, name: p.name, source: p.source, sourceName: p.sourceName,
+      pointCount: p.pointCount, packetCount: p.packetCount, verified: p.verified,
+      settings: p.settings,
+      geometry: p.geometry ? Array.from(p.geometry) : null,
+    })),
+  };
+}
+
+async function importLibrary(data, { merge = true } = {}) {
+  if (!data || data.format !== 'drift-studio-library') throw new Error('not a Drift Studio library file');
+  if (!merge) {
+    const existing = await allPatterns();
+    for (const p of existing) await deletePatternRecord(p.slot);
+  }
+  let count = 0;
+  for (const p of data.patterns || []) {
+    await putPattern({
+      ...p,
+      geometry: p.geometry ? new Int32Array(p.geometry) : null,
+    });
+    count++;
+  }
+  if (data.settings) saveSettings({ ...loadSettings(), ...data.settings });
+  return count;
+}
+
+// Lowest unused slot, so uploads fill gaps rather than climbing forever.
+function nextFreeSlot(tableIds = [], localRecords = [], { min = 1, max = 600 } = {}) {
+  const used = new Set([...tableIds, ...localRecords.map(r => r.slot)]);
+  for (let i = min; i <= max; i++) if (!used.has(i)) return i;
+  return null;
+}
+
+return { DEFAULT_SETTINGS, putPattern, getPattern, allPatterns, deletePatternRecord, renamePattern, packGeometry, unpackGeometry, loadSettings, saveSettings, exportLibrary, importLibrary, nextFreeSlot };
+})();
+
+/* ===== src/ble.js ===== */
+const BLE = (() => {
+// Web Bluetooth transport for the Drift table.
+//
+// Two things matter and are easy to get wrong:
+//  1. Web Bluetooth allows exactly one GATT operation at a time, so every read,
+//     write and notify subscription goes through a single mutex.
+//  2. The table pushes state and pattern lists on its own; there is no query
+//     command. Sending ACK/startup frames nudges the firmware into emitting them.
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+const TIMING = {
+  uploadCadence: 0.035,
+  uploadSlowStartCadence: 0.08,
+  slowStartPackets: 8,
+  beginSettle: 0.35,
+  endPhaseDelay: 0.5,
+  endRetries: 4,
+  endRetryDelay: 0.08,
+  rxGateTimeoutData: 0.20,
+  rxGateTimeoutEnd: 0.22,
+  verifyPrecheckDelay: 3.0,
+  largePatternThresholdPackets: 1600,
+  largePatternCadence: 0.045,
+};
+
+class DriftTable extends EventTarget {
+  constructor() {
+    super();
+    this.device = null;
+    this.server = null;
+    this.writeChar = null;
+    this.notifyChar = null;
+    this.reader = new P.FrameReader();
+    this.connected = false;
+    this.initComplete = false;
+    this.rxCounter = 0;
+    this.txCounter = 0;
+    this.lastRxAt = 0;
+    this.state = null;
+    this.imageIds = new P.ImageIdStream();
+    this.patternIds = [];
+    this.playlistNames = [];
+    this.uploadStatusEvents = [];
+    this.log = [];
+    this.gatingProductive = null;
+    this.inventory = [];
+    this._chain = Promise.resolve();
+    this._nudgeTimer = null;
+    this._wakeLock = null;
+    this._uploadActive = false;
+    this._lastAutoAck = 0;
+  }
+
+  // -------------------------------------------------------------- plumbing
+
+  emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); }
+
+  trace(kind, message) {
+    const entry = { t: Date.now(), kind, message };
+    this.log.push(entry);
+    if (this.log.length > 600) this.log.splice(0, 200);
+    this.emit('trace', entry);
+  }
+
+  // Serialise every GATT call; concurrent ops throw "operation already in progress".
+  gatt(fn) {
+    const run = this._chain.then(fn, fn);
+    this._chain = run.then(() => {}, () => {});
+    return run;
+  }
+
+  static get available() {
+    return typeof navigator !== 'undefined' && !!navigator.bluetooth;
+  }
+
+
+  // -------------------------------------------------------------- connect
+
+  async connect({ namePrefix = '' } = {}) {
+    if (!DriftTable.available) {
+      throw new Error('This browser has no Web Bluetooth. On Android use Chrome; on iPhone use a Web Bluetooth browser such as Bluefy.');
+    }
+
+    const options = namePrefix
+      ? { filters: [{ namePrefix }], optionalServices: P.SERVICE_CANDIDATES }
+      : { acceptAllDevices: true, optionalServices: P.SERVICE_CANDIDATES };
+
+    this.trace('CONNECT', `requesting device ${namePrefix ? `namePrefix=${namePrefix}` : '(all)'}`);
+    this.device = await navigator.bluetooth.requestDevice(options);
+    this.device.addEventListener('gattserverdisconnected', () => this._onDisconnect());
+
+    this.emit('status', { phase: 'connecting', name: this.device.name || 'table' });
+    this.server = await this.gatt(() => this.device.gatt.connect());
+
+    await this._discover();
+
+    try {
+      await this.gatt(() => this.notifyChar.startNotifications());
+    } catch (e) {
+      throw new Error(`The table accepted the connection but refused to stream ` +
+        `notifications on ${this.notifyChar.uuid.slice(4, 8)} (${e.message}). ` +
+        `Channels seen: ${this.inventory.join('  ')}`);
+    }
+    this.notifyChar.addEventListener('characteristicvaluechanged', e => this._onNotify(e));
+    this.connected = true;
+    this.emit('status', { phase: 'subscribed', name: this.device.name || 'table' });
+
+    await sleep(200);
+    await this.send(P.STARTUP_PACKET, { label: 'startup' });
+
+    // Wait for the firmware's init-complete frame, but do not block forever.
+    const gotInit = await this._waitFor(() => this.initComplete, 12000);
+    this.trace('INIT', gotInit ? 'init complete' : 'init wait timed out, continuing');
+
+    this.startNudging();
+    this.emit('status', { phase: 'ready', name: this.device.name || 'table', initComplete: this.initComplete });
+    return { name: this.device.name || 'table', initComplete: this.initComplete };
+  }
+
+  // Characteristic discovery.
+  //
+  // Deliberately paranoid: different firmware revisions and different Android
+  // GATT stacks expose this module in slightly different shapes, so nothing is
+  // assumed beyond "an object that can actually do the job". Every candidate is
+  // checked for the methods we will call before it is accepted, and the full
+  // inventory is kept so a failure can be reported precisely.
+  async _discover() {
+    // Web Bluetooth spells this startNotifications(). startNotify() is the
+    // Python bleak name and does not exist in the browser API.
+    const canNotify = c => c && typeof c.startNotifications === 'function' &&
+      typeof c.addEventListener === 'function';
+    const canWrite = c => c && (typeof c.writeValueWithoutResponse === 'function' ||
+      typeof c.writeValueWithResponse === 'function' || typeof c.writeValue === 'function');
+    const short = uuid => (typeof uuid === 'string' && uuid.length === 36)
+      ? uuid.slice(4, 8).toLowerCase() : String(uuid).toLowerCase();
+
+    let services = [];
+    try {
+      services = (await this.gatt(() => this.server.getPrimaryServices())) || [];
+    } catch (e) {
+      this.trace('DISCOVER', `getPrimaryServices failed: ${e.message}`);
+    }
+
+    // Always probe the named candidates too, not only when the bulk call comes
+    // back empty: some Android GATT stacks return a partial list, which would
+    // otherwise hide the vendor service we actually need.
+    const seen = new Set(services.map(s => String(s.uuid).toLowerCase()));
+    for (const candidate of P.SERVICE_CANDIDATES) {
+      try {
+        const extra = await this.gatt(() => this.server.getPrimaryService(candidate));
+        const key = String(extra && extra.uuid).toLowerCase();
+        if (extra && !seen.has(key)) { seen.add(key); services.push(extra); }
+      } catch { /* service not present or blocked */ }
+    }
+
+    // Build a full inventory first, then choose. Choosing while walking makes a
+    // bad early match impossible to recover from.
+    const inventory = [];
+    for (const service of services) {
+      let chars = [];
+      try { chars = (await this.gatt(() => service.getCharacteristics())) || []; }
+      catch (e) { inventory.push({ svc: short(service.uuid), err: e.message }); continue; }
+
+      for (const c of chars) {
+        const props = c && c.properties ? c.properties : {};
+        inventory.push({
+          svc: short(service.uuid),
+          chr: short(c && c.uuid),
+          notify: !!props.notify, indicate: !!props.indicate,
+          write: !!props.write, writeNR: !!props.writeWithoutResponse,
+          canNotify: canNotify(c), canWrite: canWrite(c),
+          ref: c,
+        });
+      }
+    }
+
+    this.inventory = inventory.map(e => {
+      if (e.err) return `${e.svc}: error ${e.err}`;
+      const props = [
+        e.notify && 'notify', e.indicate && 'indicate',
+        e.write && 'write', e.writeNR && 'writeNR',
+      ].filter(Boolean).join(',') || 'none';
+      // Only flag the genuinely odd case: it advertises a capability it cannot
+      // actually perform. A write-only characteristic having no startNotifications is
+      // normal and should not look like a fault.
+      const faults = [
+        (e.notify || e.indicate) && !e.canNotify && 'no-startNotifications',
+        (e.write || e.writeNR) && !e.canWrite && 'no-write-method',
+      ].filter(Boolean);
+      return `${e.svc}/${e.chr} [${props}]${faults.length ? ' !' + faults.join('!') : ''}`;
+    });
+    this.trace('DISCOVER', `found ${inventory.length}: ${this.inventory.join('  ') || 'nothing'}`);
+
+    const WRITE_SHORT = P.WRITE_UUID.slice(4, 8);
+    const NOTIFY_SHORT = P.NOTIFY_UUID.slice(4, 8);
+
+    // Preference order: the known UUID that works, then any characteristic
+    // whose capabilities fit, matched on the 16-bit short form so a non-standard
+    // base UUID does not hide it.
+    const pickNotify = [
+      e => e.chr === NOTIFY_SHORT && e.canNotify,
+      e => (e.notify || e.indicate) && e.canNotify,
+      e => e.canNotify,
+    ];
+    const pickWrite = [
+      e => e.chr === WRITE_SHORT && e.canWrite,
+      e => (e.writeNR || e.write) && e.canWrite,
+      e => e.canWrite,
+    ];
+
+    const choose = tests => {
+      for (const test of tests) {
+        const hit = inventory.find(e => !e.err && test(e));
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    const n = choose(pickNotify);
+    const w = choose(pickWrite);
+    this.notifyChar = n ? n.ref : null;
+    this.writeChar = w ? w.ref : null;
+
+    if (!this.notifyChar || !this.writeChar) {
+      const detail = this.inventory.join('\n') || 'no services or characteristics were readable';
+      throw new Error(
+        `Could not find the table's data channel.\n\n` +
+        `Wanted: ${WRITE_SHORT} to write, ${NOTIFY_SHORT} to listen.\n` +
+        `${this.writeChar ? '' : 'No usable write characteristic. '}` +
+        `${this.notifyChar ? '' : 'No usable notify characteristic. '}` +
+        `\n\nWhat the device exposes:\n${detail}`);
+    }
+
+    this.trace('DISCOVER', `using write=${short(this.writeChar.uuid)} ` +
+      `notify=${short(this.notifyChar.uuid)}` +
+      (this.writeChar === this.notifyChar ? ' (same characteristic)' : ''));
+  }
+
+  async disconnect() {
+    this.stopNudging();
+    try { if (this.device?.gatt?.connected) this.device.gatt.disconnect(); } catch {}
+    this._onDisconnect();
+  }
+
+  _onDisconnect() {
+    const was = this.connected;
+    this.connected = false;
+    this.initComplete = false;
+    this.writeChar = null;
+    this.notifyChar = null;
+    this.stopNudging();
+    this._releaseWakeLock();
+    if (was) { this.trace('DISCONNECT', 'link lost'); this.emit('status', { phase: 'disconnected' }); }
+  }
+
+  // -------------------------------------------------------------- transmit
+
+  async send(bytes, { withResponse = false, label = '' } = {}) {
+    if (!this.writeChar) throw new Error('not connected');
+    const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    await this.gatt(async () => {
+      const canNoResponse = this.writeChar.properties.writeWithoutResponse &&
+        typeof this.writeChar.writeValueWithoutResponse === 'function';
+      if (!withResponse && canNoResponse) await this.writeChar.writeValueWithoutResponse(buf);
+      else if (typeof this.writeChar.writeValueWithResponse === 'function') await this.writeChar.writeValueWithResponse(buf);
+      else await this.writeChar.writeValue(buf);
+    });
+    this.txCounter++;
+    if (label) this.trace('TX', `${label} ${P.toHex(buf)}`);
+  }
+
+  async sendControl(bytes, { retries = 3, label = '' } = {}) {
+    let lastErr;
+    for (let attempt = 1; attempt <= retries; attempt++) {
+      try { await this.send(bytes, { label: attempt === 1 ? label : `${label} retry${attempt}` }); return; }
+      catch (e) { lastErr = e; await sleep(80); }
+    }
+    throw lastErr;
+  }
+
+  // -------------------------------------------------------------- receive
+
+  _onNotify(event) {
+    const value = event.target.value;
+    const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    for (const frame of this.reader.push(bytes)) this._handleFrame(frame);
+  }
+
+  _handleFrame(frame) {
+    this.rxCounter++;
+    this.lastRxAt = Date.now();
+    const cmd = P.getCommand(frame);
+
+    if (cmd === P.CMD.HEARTBEAT) {
+      this.send(P.heartbeatReply()).catch(() => {});
+      return;
+    }
+
+    // Auto-ACK, rate limited. State frames ask for an ACK and an ACK can prompt
+    // another state frame, so an unthrottled responder can feed back on itself.
+    if (P.requiresAck(frame)) {
+      const now = Date.now();
+      if (now - this._lastAutoAck >= 80) {
+        this._lastAutoAck = now;
+        this.send(P.ACK_PACKET).catch(() => {});
+      }
+    }
+
+    if (cmd === P.CMD.INIT_COMPLETE) {
+      if (!this.initComplete) { this.initComplete = true; this.trace('RX', 'init complete'); }
+      return;
+    }
+
+    if (cmd === P.CMD.IMAGE_IDS) {
+      // During an upload, 0x34 belongs to the upload callback channel instead.
+      if (this.imageIds.ingest(frame)) {
+        this.patternIds = this.imageIds.snapshot.slice();
+        this.trace('RX', `pattern list: ${this.patternIds.length} ids`);
+        this.emit('patterns', { ids: this.patternIds });
+      }
+      return;
+    }
+
+    if (cmd === P.CMD.CURRENT_STATE) {
+      const decoded = P.decodeCurrentState(frame);
+      if (decoded) {
+        this.state = decoded;
+        this.emit('state', decoded);
+      }
+      return;
+    }
+
+    if (cmd === P.CMD.PLAYLISTS) {
+      const names = P.decodePlaylistNames(frame);
+      if (names.length) {
+        this.playlistNames = names;
+        this.emit('playlists', { names });
+      }
+      return;
+    }
+
+    const status = P.decodeUploadStatus(frame);
+    if (status) {
+      this.uploadStatusEvents.push({ ...status, rxCounter: this.rxCounter, t: Date.now() });
+      if (this.uploadStatusEvents.length > 400) this.uploadStatusEvents.splice(0, 150);
+      this.emit('uploadStatus', status);
+    }
+  }
+
+  async _waitFor(predicate, timeoutMs, pollMs = 50) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return true;
+      await sleep(pollMs);
+    }
+    return predicate();
+  }
+
+  // Wait for any inbound frame; used to pace uploads to the table's appetite.
+  async _rxGate(timeoutSeconds) {
+    const start = this.rxCounter;
+    const ok = await this._waitFor(() => this.rxCounter > start, timeoutSeconds * 1000, 8);
+    return ok;
+  }
+
+  // One paced packet: write, wait briefly for the table to answer, then top up
+  // the delay so the total matches the target cadence. The cadence is a floor on
+  // elapsed time rather than an extra sleep, which is how the native client
+  // behaves - a gate that resolves fast still yields the full cadence gap.
+  async _sendPaced(frame, { cadenceMs, gateSeconds, gate = true }) {
+    const started = performance.now();
+    await this.send(frame);
+    let observedRx = false;
+    if (gate) observedRx = await this._rxGate(gateSeconds);
+    const remaining = cadenceMs - (performance.now() - started);
+    if (remaining > 0) await sleep(remaining);
+    return observedRx;
+  }
+
+  // -------------------------------------------------------------- nudging
+
+  startNudging(intervalMs = 2600) {
+    this.stopNudging();
+    this._nudgeTimer = setInterval(() => {
+      if (!this.connected || this._uploadActive) return;
+      this.send(P.ACK_PACKET).catch(() => {});
+    }, intervalMs);
+  }
+
+  stopNudging() {
+    if (this._nudgeTimer) { clearInterval(this._nudgeTimer); this._nudgeTimer = null; }
+  }
+
+  // Poll the firmware until it emits a fresh pattern list.
+  async refreshPatterns({ attempts = 3, waitSeconds = 3 } = {}) {
+    const startCounter = this.imageIds.counter;
+    for (let a = 1; a <= attempts; a++) {
+      await this.sendControl(P.STARTUP_PACKET, { retries: 1, label: 'enum nudge' });
+      for (let p = 0; p < 5; p++) {
+        await sleep(200);
+        await this.send(P.ACK_PACKET).catch(() => {});
+      }
+      await sleep((waitSeconds * 1000) / attempts);
+      if (this.imageIds.counter > startCounter) return this.patternIds.slice();
+    }
+    return this.patternIds.slice();
+  }
+
+  async refreshState({ waitSeconds = 2 } = {}) {
+    const before = this.state;
+    for (let i = 0; i < 3; i++) { await this.send(P.ACK_PACKET).catch(() => {}); await sleep(180); }
+    await this._waitFor(() => this.state !== before, waitSeconds * 1000);
+    return this.state;
+  }
+
+  // -------------------------------------------------------------- control
+
+  async togglePlayPause() { await this.sendControl(P.TOGGLE_PLAY_PAUSE, { label: 'play/pause' }); }
+  async next() { await this.sendControl(P.NEXT_PATTERN, { label: 'next' }); }
+  async setSpeedPercent(pct) { await this.sendControl(P.setSpeedPercent(pct), { retries: 1, label: `speed ${pct}%` }); }
+  async setBrightness(pct) { await this.sendControl(P.setBrightness(pct), { retries: 1, label: `brightness ${pct}%` }); }
+  async setColorToken(tok) { await this.sendControl(P.setColorToken(tok), { retries: 1, label: `color ${tok}` }); }
+  async setColorRgb(r, g, b) { await this.sendControl(P.setColorRgb(r, g, b), { retries: 1, label: `rgb ${r},${g},${b}` }); }
+  async setShuffle(on) { await this.sendControl(P.setShufflePatterns(on), { retries: 1, label: `shuffle ${on}` }); }
+  async setPauseBetween(on) { await this.sendControl(P.setPauseBetween(on), { retries: 1, label: `pause-between ${on}` }); }
+  async startPlaylist(name) { await this.sendControl(P.startPlaylist(name), { label: `start playlist ${name}` }); }
+  async createPlaylist(name, ids) { await this.sendControl(P.createPlaylist(name, ids), { label: `create playlist ${name}` }); }
+  async deletePlaylist(name) { await this.sendControl(P.deletePlaylist(name), { label: `delete playlist ${name}` }); }
+  async deletePattern(id) { await this.sendControl(P.deletePattern(id), { label: `delete pattern ${id}` }); }
+
+  // The native sequence: select the pattern, brief pause, then kick drawing.
+  // Verified afterwards, retrying once if the table did not take it.
+  async startPattern(id, { verify = true } = {}) {
+    await this.sendControl(P.startPattern(id), { label: `start pattern ${id}` });
+    await sleep(100);
+    await this.sendControl(P.startDraw(), { label: 'start draw' });
+    if (!verify) return true;
+
+    await sleep(450);
+    await this.refreshState({ waitSeconds: 0.9 });
+    const took = () => this.state && this.state.currentId === id && this.state.playState === 1;
+    if (took()) return true;
+
+    this.trace('START', `retry: state=${this.state?.currentId}/${this.state?.playState} wanted ${id}`);
+    await this.sendControl(P.startPattern(id), { label: `start pattern ${id} retry` });
+    await sleep(100);
+    await this.sendControl(P.startDraw(), { label: 'start draw retry' });
+    await sleep(600);
+    await this.refreshState({ waitSeconds: 0.9 });
+    return took();
+  }
+
+  // -------------------------------------------------------------- wake lock
+
+  async _acquireWakeLock() {
+    try {
+      if ('wakeLock' in navigator) this._wakeLock = await navigator.wakeLock.request('screen');
+    } catch { this._wakeLock = null; }
+  }
+
+  _releaseWakeLock() {
+    try { this._wakeLock?.release(); } catch {}
+    this._wakeLock = null;
+  }
+
+  // -------------------------------------------------------------- upload
+
+  async upload(patternId, points, { onProgress = null, signal = null } = {}) {
+    if (!this.connected) throw new Error('not connected');
+    if (!points.length) throw new Error('pattern has no points');
+
+    const { frames, packetCount } = P.buildUploadSequence(patternId, points);
+    const dataFrames = frames.slice(1, frames.length - 1);
+    const large = packetCount >= TIMING.largePatternThresholdPackets;
+    const cadence = (large ? TIMING.largePatternCadence : TIMING.uploadCadence) * 1000;
+
+    this._uploadActive = true;
+    this.stopNudging();
+    await this._acquireWakeLock();
+    this.uploadStatusEvents = [];
+    this.gatingProductive = null;
+    const baselineIds = new Set(this.patternIds);
+    const t0 = Date.now();
+
+    const report = (phase, done, extra = {}) => {
+      const pct = packetCount ? done / packetCount : 0;
+      const elapsed = (Date.now() - t0) / 1000;
+      const eta = pct > 0.02 ? (elapsed / pct) * (1 - pct) : null;
+      onProgress?.({ phase, done, total: packetCount, pct, elapsed, eta, ...extra });
+      this.emit('uploadProgress', { phase, done, total: packetCount, pct, elapsed, eta, ...extra });
+    };
+
+    try {
+      this.trace('UPLOAD', `begin id=${patternId} points=${points.length} packets=${packetCount}${large ? ' (large profile)' : ''}`);
+      report('begin', 0);
+      await this.sendControl(frames[0], { retries: 3, label: 'upload begin' });
+      await sleep(TIMING.beginSettle * 1000);
+
+      let timeoutStreak = 0, gateHits = 0, gateMisses = 0;
+      for (let i = 0; i < dataFrames.length; i++) {
+        if (signal?.aborted) throw new Error('upload cancelled');
+
+        const slow = i < TIMING.slowStartPackets;
+        const got = await this._sendPaced(dataFrames[i], {
+          cadenceMs: slow ? TIMING.uploadSlowStartCadence * 1000 : cadence,
+          gateSeconds: TIMING.rxGateTimeoutData,
+          gate: this.gatingProductive !== false,
+        });
+
+        // Gating is flow control, so it only earns its latency while the table
+        // is actually answering. If it stays silent, fall back to pure cadence
+        // instead of paying the gate timeout on every remaining packet.
+        if (this.gatingProductive !== false) {
+          if (got) { gateHits++; timeoutStreak = 0; }
+          else { gateMisses++; timeoutStreak++; }
+          if (this.gatingProductive === null && gateHits + gateMisses >= 20) {
+            this.gatingProductive = gateHits > 0;
+            this.trace('UPLOAD', `rx gating ${this.gatingProductive ? 'active' : 'disabled (table silent)'}`);
+          }
+          if (timeoutStreak >= 24) {
+            this.gatingProductive = false;
+            this.trace('UPLOAD', 'rx gating disabled after repeated timeouts');
+          }
+        }
+
+        if ((i & 7) === 0 || i === dataFrames.length - 1) report('data', i + 1);
+      }
+
+      report('finalise', packetCount);
+      await sleep(TIMING.endPhaseDelay * 1000);
+      for (let attempt = 1; attempt <= TIMING.endRetries; attempt++) {
+        await this.sendControl(frames[frames.length - 1], { retries: 1, label: `upload end ${attempt}` });
+        const done = await this._waitFor(
+          () => this.uploadStatusEvents.some(e => e.patternId === patternId && e.subtype === 0x03),
+          TIMING.rxGateTimeoutEnd * 1000 + 400);
+        if (done) break;
+        await sleep(TIMING.endRetryDelay * 1000);
+      }
+
+      report('verify', packetCount);
+      await sleep(TIMING.verifyPrecheckDelay * 1000);
+
+      const commitMarker = this.uploadStatusEvents.some(e => e.patternId === patternId && e.subtype === 0x03);
+      await this.refreshPatterns({ attempts: 3, waitSeconds: 4 });
+      const present = this.patternIds.includes(patternId);
+      const appeared = present && !baselineIds.has(patternId);
+
+      const result = {
+        patternId, packetCount, points: points.length,
+        seconds: (Date.now() - t0) / 1000,
+        commitMarker, present, appeared,
+        verified: present || commitMarker,
+      };
+      this.trace('UPLOAD', `done id=${patternId} verified=${result.verified} marker=${commitMarker} present=${present} in ${result.seconds.toFixed(1)}s`);
+      report('done', packetCount, { result });
+      return result;
+    } finally {
+      this._uploadActive = false;
+      this._releaseWakeLock();
+      this.startNudging();
+    }
+  }
+}
+
+return { TIMING, DriftTable };
+})();
+
+const { DriftTable, TIMING } = BLE;
+// Drift Studio - UI controller.
+
+
+
+
+
+
+const BUILD = '20261206-2005';
+const $ = sel => document.querySelector(sel);
+const $$ = sel => Array.from(document.querySelectorAll(sel));
+const fmt = n => n.toLocaleString();
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+const table = new DriftTable();
+let settings = DB.loadSettings();
+let records = [];
+let selection = new Set();
+let selectMode = false;
+let progressMax = new Map();
+
+// Current studio draft
+let draft = { rows: null, points: null, stats: null, source: 'generator', sourceName: '', busy: false };
+let previewMode = settings.previewMode || 'sand';
+let uploadAbort = null;
+let renderToken = 0;
+
+// ---------------------------------------------------------------- chrome
+
+function toast(msg, bad = false) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.toggle('bad', bad);
+  t.classList.add('show');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.remove('show'), 2800);
+}
+
+function showView(name) {
+  $$('.view').forEach(v => v.classList.toggle('active', v.id === `v-${name}`));
+  $$('nav button').forEach(b => b.classList.toggle('on', b.dataset.view === name));
+  window.scrollTo(0, 0);
+  if (name === 'patterns') renderGrid();
+  if (name === 'lists') renderLists();
+}
+$$('nav button').forEach(b => b.addEventListener('click', () => showView(b.dataset.view)));
+
+function openSheet(title, build) {
+  $('#sheetTitle').textContent = title;
+  const body = $('#sheetBody');
+  body.innerHTML = '';
+  build(body);
+  $('#sheet').classList.add('open');
+}
+const closeSheet = () => $('#sheet').classList.remove('open');
+$$('#sheet [data-close]').forEach(el => el.addEventListener('click', closeSheet));
+
+function setSwitch(el, on) { el.classList.toggle('on', !!on); }
+function bindSwitch(el, initial, onChange) {
+  setSwitch(el, initial);
+  el.addEventListener('click', () => {
+    const next = !el.classList.contains('on');
+    setSwitch(el, next);
+    onChange(next);
+  });
+}
+
+function persist(patch) {
+  settings = { ...settings, ...patch };
+  DB.saveSettings(settings);
+}
+
+// ---------------------------------------------------------------- connection
+
+function setLink(phase, text) {
+  const btn = $('#linkBtn');
+  btn.classList.toggle('on', phase === 'ready');
+  btn.classList.toggle('busy', phase === 'connecting' || phase === 'subscribed');
+  $('#linkTxt').textContent = text;
+}
+
+function setControlsEnabled(on) {
+  ['#btnPlay', '#btnNext', '#btnPrevSlot', '#spd', '#bri', '#btnColorRgb', '#btnRawSend']
+    .forEach(s => { const el = $(s); if (el) el.disabled = !on; });
+  $$('#swatches .swatch').forEach(el => el.disabled = !on);
+  refreshUploadButtons();
+}
+
+async function connect() {
+  if (!DriftTable.available) {
+    toast('This browser has no Web Bluetooth', true);
+    openSheet('Bluetooth unavailable', body => {
+      body.innerHTML = `<div class="note">
+        This page talks to the table directly over Bluetooth, which needs a browser that
+        supports Web Bluetooth.
+        <div class="warn" style="margin-top:12px">
+          <b>Android:</b> open this page in Chrome.<br>
+          <b>iPhone:</b> Safari does not support it; a Web Bluetooth browser such as Bluefy works.<br>
+          <b>In an app frame:</b> open this page in its own browser tab.
+        </div>
+        Everything else in here (generating patterns, previews, your library) works without
+        Bluetooth &mdash; only sending to the table needs it.</div>`;
+    });
+    return;
+  }
+  try {
+    setLink('connecting', 'Pairing…');
+    const info = await table.connect({ namePrefix: settings.namePrefix || '' });
+    setLink('ready', info.name);
+    setControlsEnabled(true);
+    toast(info.initComplete ? `Connected to ${info.name}` : `${info.name} connected (no init frame)`);
+    await table.setSpeedPercent(settings.lastSpeed ?? 100);
+    $('#spd').value = settings.lastSpeed ?? 100;
+    $('#spdVal').textContent = `${settings.lastSpeed ?? 100}%`;
+    await table.refreshPatterns();
+    await table.refreshState();
+    renderGrid();
+  } catch (e) {
+    setLink('idle', 'Connect');
+    const msg = e?.message || 'Could not connect';
+    if (/cancell?ed|User cancelled|chooser/i.test(msg)) return;
+    // Discovery failures carry a device report; a toast would cut it off.
+    if (msg.length > 70 || msg.includes('\n')) showConnectReport(msg);
+    else toast(msg, true);
+  }
+}
+
+// Long connection errors get a readable panel with a copy button, so the device
+// report can be sent on without retyping it.
+function showConnectReport(msg) {
+  openSheet('Connection problem', body => {
+    const pre = document.createElement('div');
+    pre.className = 'log';
+    pre.style.maxHeight = '300px';
+    pre.textContent = msg;
+    body.appendChild(pre);
+
+    const gap = document.createElement('div');
+    gap.className = 'gap';
+    body.appendChild(gap);
+
+    const copy = document.createElement('button');
+    copy.className = 'btn full';
+    copy.textContent = 'Copy report';
+    copy.style.marginBottom = '8px';
+    copy.addEventListener('click', async () => {
+      const full = msg + '\n\n--- log ---\n' +
+        table.log.slice(-60).map(e => `${e.kind} ${e.message}`).join('\n');
+      try { await navigator.clipboard.writeText(full); toast('Report copied'); }
+      catch { toast('Could not copy', true); }
+    });
+    body.appendChild(copy);
+
+    const again = document.createElement('button');
+    again.className = 'btn primary full';
+    again.textContent = 'Try again';
+    again.addEventListener('click', () => { closeSheet(); connect(); });
+    body.appendChild(again);
+  });
+}
+
+$('#linkBtn').addEventListener('click', () => table.connected ? showView('settings') : connect());
+$('#btnReconnect').addEventListener('click', connect);
+$('#btnDisconnect').addEventListener('click', () => table.disconnect());
+
+table.addEventListener('status', e => {
+  const { phase, name } = e.detail;
+  if (phase === 'disconnected') {
+    setLink('idle', 'Connect');
+    setControlsEnabled(false);
+    $('#npTitle').textContent = 'Not connected';
+    $('#npSub').textContent = 'Tap Connect to pair with your table';
+    $('#npState').textContent = '—';
+    toast('Table disconnected', true);
+  } else if (phase === 'connecting') setLink('connecting', 'Pairing…');
+  else if (phase === 'ready') setLink('ready', name);
+});
+
+table.addEventListener('trace', () => {
+  $('#diagCounts').textContent = `${table.rxCounter} / ${table.txCounter}`;
+  if (table.writeChar && table.notifyChar) {
+    $('#diagChan').textContent =
+      `${table.writeChar.uuid.slice(4, 8)} → / ← ${table.notifyChar.uuid.slice(4, 8)}`;
+  }
+  if (table.inventory?.length) $('#diagInv').textContent = table.inventory.join('\n');
+  if ($('#v-settings').classList.contains('active')) renderLog();
+});
+
+function renderLog() {
+  const box = $('#logBox');
+  const lines = table.log.slice(-120).map(e => {
+    const t = new Date(e.t).toLocaleTimeString([], { hour12: false });
+    return `${t} ${e.kind.padEnd(9)} ${e.message}`;
+  });
+  box.textContent = lines.join('\n') || 'Nothing yet.';
+  box.scrollTop = box.scrollHeight;
+}
+$('#btnCopyLog').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(table.log.map(e => `${e.kind} ${e.message}`).join('\n'));
+    toast('Log copied');
+  } catch { toast('Could not copy', true); }
+});
+
+// ---------------------------------------------------------------- now playing
+
+table.addEventListener('state', e => {
+  const s = e.detail;
+  const rec = records.find(r => r.slot === s.currentId);
+  // The table keeps no pattern names, so the slot number is the only reliable
+  // identity. Anything in the state frame's name field is a table-side label.
+  $('#npTitle').textContent = rec?.name || `Slot ${s.currentId}`;
+  const bits = [`Slot ${s.currentId}`];
+  if (s.isPlaylist) bits.push(s.name ? `playlist “${s.name}”` : 'playlist');
+  else if (s.name) bits.push(s.name);
+  if (rec?.sourceName && rec.sourceName !== rec.name) bits.push(rec.sourceName);
+  $('#npSub').textContent = bits.join(' · ');
+  $('#npState').textContent = s.runState;
+
+  $('#playIcon').innerHTML = s.playState === 1
+    ? '<path d="M6 5h4v14H6zm8 0h4v14h-4z"/>'
+    : '<path d="M8 5v14l11-7z"/>';
+
+  const prev = progressMax.get(s.currentId) || 0;
+  const max = Math.max(prev, s.progress);
+  progressMax.set(s.currentId, max);
+  const pct = max > 0 ? Math.min(1, s.progress / max) : 0;
+  $('#npProg').style.width = `${pct * 100}%`;
+  $('#npProgTxt').textContent = s.progress ? `${s.progress}` : '';
+
+  drawNowPlaying(s.currentId, pct);
+  if ($('#v-patterns').classList.contains('active')) highlightPlaying(s.currentId);
+});
+
+async function drawNowPlaying(slot, pct) {
+  const canvas = $('#npCanvas');
+  const rec = records.find(r => r.slot === slot);
+  if (!rec?.geometry) {
+    canvas.classList.add('hidden');
+    $('#npEmpty').classList.remove('hidden');
+    return;
+  }
+  canvas.classList.remove('hidden');
+  $('#npEmpty').classList.add('hidden');
+  const pts = DB.unpackGeometry(rec.geometry);
+  V.renderPath(canvas, pts, { lineWidth: 1.1, stroke: 'rgba(40,34,26,.9)', background: '#d9cdb5', progress: 1 });
+  if (pct > 0.001 && pct < 0.999) {
+    V.renderPath(canvas, pts, { lineWidth: 1.6, stroke: '#2a2318', background: '#d9cdb5', progress: pct, tray: false });
+  }
+}
+
+$('#btnPlay').addEventListener('click', async () => {
+  try { await table.togglePlayPause(); await sleep(350); await table.refreshState(); }
+  catch (e) { toast(e.message, true); }
+});
+$('#btnNext').addEventListener('click', async () => {
+  try { await table.next(); await sleep(500); await table.refreshState(); }
+  catch (e) { toast(e.message, true); }
+});
+$('#btnPrevSlot').addEventListener('click', async () => {
+  const ids = table.patternIds;
+  if (!ids.length) return;
+  const cur = table.state?.currentId;
+  const i = ids.indexOf(cur);
+  const target = i > 0 ? ids[i - 1] : ids[ids.length - 1];
+  await playSlot(target);
+});
+
+// ---------------------------------------------------------------- sliders
+
+function bindSlider(id, valId, format, onCommit) {
+  const el = $(id), out = $(valId);
+  const show = () => { out.textContent = format(Number(el.value)); };
+  el.addEventListener('input', show);
+  let timer = null;
+  el.addEventListener('input', () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => onCommit(Number(el.value)), 180);
+  });
+  show();
+}
+
+bindSlider('#spd', '#spdVal', v => `${v}%`, async v => {
+  persist({ lastSpeed: v });
+  if (table.connected) { try { await table.setSpeedPercent(v); } catch (e) { toast(e.message, true); } }
+});
+bindSlider('#bri', '#briVal', v => `${v}%`, async v => {
+  persist({ lastBrightness: v });
+  if (table.connected) { try { await table.setBrightness(v); } catch (e) { toast(e.message, true); } }
+});
+
+// ---------------------------------------------------------------- colour
+
+const COLOR_TOKENS = [
+  ['red', '#d8503c'], ['gree', '#5fb356'], ['blue', '#4a7fd4'],
+  ['yell', '#e0c04a'], ['cyan', '#4fb8c4'], ['mage', '#c45bb0'],
+  ['whit', '#f0e8da'], ['oran', '#e0893c'],
+];
+const swWrap = $('#swatches');
+for (const [token, css] of COLOR_TOKENS) {
+  const b = document.createElement('button');
+  b.className = 'swatch';
+  b.style.background = css;
+  b.title = token;
+  b.disabled = true;
+  b.addEventListener('click', async () => {
+    $$('#swatches .swatch').forEach(s => s.classList.remove('on'));
+    b.classList.add('on');
+    try { await table.setColorToken(token); } catch (e) { toast(e.message, true); }
+  });
+  swWrap.appendChild(b);
+}
+$('#btnColorRgb').addEventListener('click', async () => {
+  const hex = $('#colorPick').value;
+  const r = parseInt(hex.slice(1, 3), 16), g = parseInt(hex.slice(3, 5), 16), b = parseInt(hex.slice(5, 7), 16);
+  $$('#swatches .swatch').forEach(s => s.classList.remove('on'));
+  try { await table.setColorRgb(r, g, b); toast('Colour sent'); } catch (e) { toast(e.message, true); }
+});
+
+bindSwitch($('#swShuffle'), false, async on => {
+  try { await table.setShuffle(on); } catch (e) { toast(e.message, true); setSwitch($('#swShuffle'), !on); }
+});
+bindSwitch($('#swPause'), false, async on => {
+  try { await table.setPauseBetween(on); } catch (e) { toast(e.message, true); setSwitch($('#swPause'), !on); }
+});
+
+// ---------------------------------------------------------------- pattern grid
+
+table.addEventListener('patterns', () => { renderGrid(); refreshUploadButtons(); });
+
+async function loadRecords() {
+  try { records = await DB.allPatterns(); }
+  catch { records = []; }
+}
+
+function highlightPlaying(slot) {
+  $$('#patGrid .tile').forEach(t => t.classList.toggle('playing', Number(t.dataset.slot) === slot));
+}
+
+function renderGrid() {
+  const grid = $('#patGrid');
+  const ids = table.patternIds.slice();
+  // Include local-only slots so patterns you made are visible before enumeration.
+  for (const r of records) if (!ids.includes(r.slot)) ids.push(r.slot);
+  ids.sort((a, b) => a - b);
+
+  $('#patEmpty').classList.toggle('hidden', ids.length > 0);
+  grid.innerHTML = '';
+
+  for (const slot of ids) {
+    const rec = records.find(r => r.slot === slot);
+    const tile = document.createElement('button');
+    tile.className = 'tile' + (selectMode ? ' selectable' : '') + (selection.has(slot) ? ' selected' : '');
+    tile.dataset.slot = slot;
+
+    if (rec?.geometry) {
+      const cv = document.createElement('canvas');
+      cv.width = 220; cv.height = 220;
+      tile.appendChild(cv);
+      requestAnimationFrame(() => {
+        try { V.renderThumb(cv, DB.unpackGeometry(rec.geometry)); } catch {}
+      });
+    } else {
+      const ph = document.createElement('div');
+      ph.className = 'ph';
+      ph.textContent = slot;
+      tile.appendChild(ph);
+    }
+
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.innerHTML = `<div class="nm"></div><div class="id">Slot ${slot}${table.patternIds.includes(slot) ? '' : ' · local'}</div>`;
+    meta.querySelector('.nm').textContent = rec?.name || `Pattern ${slot}`;
+    tile.appendChild(meta);
+
+    const sel = document.createElement('div');
+    sel.className = 'sel';
+    sel.innerHTML = '<svg viewBox="0 0 24 24"><path d="M9 16.2l-3.5-3.5-1.4 1.4L9 19 20 8l-1.4-1.4z"/></svg>';
+    tile.appendChild(sel);
+
+    tile.addEventListener('click', () => {
+      if (selectMode) {
+        if (selection.has(slot)) selection.delete(slot); else selection.add(slot);
+        renderGrid(); updateSelectionUi();
+      } else slotSheet(slot);
+    });
+    grid.appendChild(tile);
+  }
+  if (table.state) highlightPlaying(table.state.currentId);
+}
+
+function slotSheet(slot) {
+  const rec = records.find(r => r.slot === slot);
+  const onTable = table.patternIds.includes(slot);
+  openSheet(rec?.name || `Slot ${slot}`, body => {
+    const mk = (label, cls, fn) => {
+      const b = document.createElement('button');
+      b.className = `btn ${cls} full`;
+      b.textContent = label;
+      b.style.marginBottom = '8px';
+      b.addEventListener('click', fn);
+      body.appendChild(b);
+      return b;
+    };
+    const info = document.createElement('div');
+    info.className = 'note';
+    info.style.marginBottom = '14px';
+    info.textContent = [
+      `Slot ${slot}`,
+      onTable ? 'on the table' : 'not seen on the table',
+      rec?.pointCount ? `${fmt(rec.pointCount)} points` : null,
+      rec?.sourceName || null,
+    ].filter(Boolean).join(' · ');
+    body.appendChild(info);
+
+    mk('Play this', 'primary', async () => { closeSheet(); await playSlot(slot); })
+      .disabled = !table.connected;
+
+    mk('Rename', 'ghost', () => {
+      openSheet('Rename', b2 => {
+        b2.innerHTML = `<label class="fld"><span>Name</span><input type="text" id="rnInput"></label>`;
+        const input = b2.querySelector('#rnInput');
+        input.value = rec?.name || `Pattern ${slot}`;
+        const save = document.createElement('button');
+        save.className = 'btn primary full';
+        save.textContent = 'Save';
+        save.addEventListener('click', async () => {
+          await DB.renamePattern(slot, input.value.trim() || `Pattern ${slot}`);
+          await loadRecords(); renderGrid(); closeSheet(); toast('Renamed');
+        });
+        b2.appendChild(save);
+        setTimeout(() => input.focus(), 50);
+      });
+    });
+
+    if (rec?.geometry) {
+      mk('Open in Studio', 'ghost', () => {
+        const pts = DB.unpackGeometry(rec.geometry);
+        draft = {
+          rows: null, points: pts,
+          stats: { outputPoints: pts.length, packetCount: Math.ceil(pts.length / 40), branchSwitches: 0, visualErrMaxIn: 0 },
+          source: 'library', sourceName: rec.name, busy: false, readonly: true,
+        };
+        $('#slot').value = slot;
+        $('#pname').value = rec.name;
+        closeSheet(); showView('studio');
+        paintPreview(); showStats();
+        toast('Loaded into Studio');
+      });
+    }
+
+    mk('Delete from table', 'danger', async () => {
+      closeSheet();
+      try {
+        await table.deletePattern(slot);
+        toast(`Asked the table to clear slot ${slot}`);
+        await sleep(600);
+        await table.refreshPatterns();
+      } catch (e) { toast(e.message, true); }
+    }).disabled = !table.connected;
+
+    mk('Forget locally', 'ghost', async () => {
+      await DB.deletePatternRecord(slot);
+      await loadRecords(); renderGrid(); closeSheet(); toast('Removed from this phone');
+    }).disabled = !rec;
+  });
+}
+
+async function playSlot(slot) {
+  try {
+    toast(`Starting slot ${slot}…`);
+    const ok = await table.startPattern(slot);
+    if (!ok) toast('Table did not confirm the start', true);
+  } catch (e) { toast(e.message, true); }
+}
+
+$('#btnRefresh').addEventListener('click', async () => {
+  if (!table.connected) { toast('Not connected', true); return; }
+  toast('Asking the table…');
+  await table.refreshPatterns();
+  renderGrid();
+  toast(`${table.patternIds.length} slots in use`);
+});
+
+$('#chipSelect').addEventListener('click', () => {
+  selectMode = !selectMode;
+  $('#chipSelect').classList.toggle('on', selectMode);
+  if (!selectMode) selection.clear();
+  renderGrid(); updateSelectionUi();
+});
+$('#chipClearSel').addEventListener('click', () => { selection.clear(); renderGrid(); updateSelectionUi(); });
+$('#chipMakeList').addEventListener('click', () => showView('lists'));
+
+function updateSelectionUi() {
+  const n = selection.size;
+  $('#chipMakeList').classList.toggle('hidden', n === 0);
+  $('#chipClearSel').classList.toggle('hidden', n === 0);
+  $('#chipMakeList').textContent = `Make playlist (${n})`;
+  const has = n > 0;
+  $('#newListBox').classList.toggle('hidden', !has);
+  $('#selNote').textContent = has
+    ? `${n} slot${n === 1 ? '' : 's'} selected: ${[...selection].sort((a, b) => a - b).join(', ')}`
+    : 'Nothing selected. Go to Patterns, tap Select, choose some slots, then come back.';
+}
+
+// ---------------------------------------------------------------- playlists
+
+table.addEventListener('playlists', () => renderLists());
+
+function renderLists() {
+  const wrap = $('#listList');
+  const names = table.playlistNames;
+  $('#listEmpty').classList.toggle('hidden', names.length > 0);
+  wrap.innerHTML = '';
+  for (const name of names) {
+    const row = document.createElement('div');
+    row.className = 'item';
+    row.innerHTML = `<div class="grow"><b></b><div class="tiny">On the table</div></div>
+      <div class="act">
+        <button class="iconbtn" title="Play"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></button>
+        <button class="iconbtn danger" title="Delete"><svg viewBox="0 0 24 24"><path d="M6 7h12l-1 13H7zM9 4h6l1 2H8z"/></svg></button>
+      </div>`;
+    row.querySelector('b').textContent = name;
+    const [playBtn, delBtn] = row.querySelectorAll('.iconbtn');
+    playBtn.addEventListener('click', async () => {
+      try { await table.startPlaylist(name); toast(`Started “${name}”`); } catch (e) { toast(e.message, true); }
+    });
+    delBtn.addEventListener('click', async () => {
+      openSheet('Delete playlist', b => {
+        b.innerHTML = `<div class="note" style="margin-bottom:14px">Delete “${name}” from the table?
+          The patterns themselves stay put.</div>`;
+        const go = document.createElement('button');
+        go.className = 'btn danger full';
+        go.textContent = 'Delete';
+        go.addEventListener('click', async () => {
+          closeSheet();
+          try {
+            await table.deletePlaylist(name);
+            toast('Deleted');
+            await sleep(700);
+            table.playlistNames = table.playlistNames.filter(n => n !== name);
+            renderLists();
+          } catch (e) { toast(e.message, true); }
+        });
+        b.appendChild(go);
+      });
+    });
+    wrap.appendChild(row);
+  }
+  updateSelectionUi();
+}
+
+$('#btnRefreshLists').addEventListener('click', async () => {
+  if (!table.connected) { toast('Not connected', true); return; }
+  toast('Asking the table…');
+  await table.refreshState({ waitSeconds: 2.4 });
+  renderLists();
+});
+
+$('#btnCreateList').addEventListener('click', async () => {
+  const name = $('#listName').value.trim();
+  if (!name) { toast('Give it a name', true); return; }
+  if (!/^[\x20-\x7e]+$/.test(name)) { toast('ASCII characters only', true); return; }
+  const ids = [...selection].sort((a, b) => a - b);
+  if (!ids.length) { toast('Select some patterns first', true); return; }
+  try {
+    await table.createPlaylist(name, ids);
+    toast(`Created “${name}” with ${ids.length} patterns`);
+    selection.clear(); selectMode = false;
+    $('#chipSelect').classList.remove('on');
+    $('#listName').value = '';
+    renderGrid(); updateSelectionUi();
+    await sleep(800);
+    await table.refreshState({ waitSeconds: 2.4 });
+    renderLists();
+  } catch (e) { toast(e.message, true); }
+});
+
+// ---------------------------------------------------------------- studio: sources
+
+const genSel = $('#genSel');
+for (const [key, gen] of Object.entries(S.GENERATORS)) {
+  const o = document.createElement('option');
+  o.value = key; o.textContent = gen.label;
+  genSel.appendChild(o);
+}
+genSel.value = 'rose';
+
+function renderGenParams() {
+  const key = genSel.value;
+  const gen = S.GENERATORS[key];
+  $('#genDesc').textContent = gen.desc;
+  const wrap = $('#genParams');
+  wrap.innerHTML = '';
+  for (const [pk, def] of Object.entries(gen.params || {})) {
+    const box = document.createElement('div');
+    box.className = 'sl';
+    box.innerHTML = `<div class="top"><b></b><span></span></div>
+      <input type="range" min="${def.min}" max="${def.max}" step="${def.step}" value="${def.value}">`;
+    box.querySelector('b').textContent = def.label;
+    const out = box.querySelector('span'), input = box.querySelector('input');
+    out.textContent = def.value;
+    input.dataset.param = pk;
+    input.addEventListener('input', () => { out.textContent = input.value; scheduleBuild(); });
+    wrap.appendChild(box);
+  }
+  scheduleBuild();
+}
+genSel.addEventListener('change', renderGenParams);
+
+function genParamValues() {
+  const out = {};
+  $$('#genParams input[data-param]').forEach(i => { out[i.dataset.param] = Number(i.value); });
+  return out;
+}
+
+$$('#srcSeg button').forEach(b => b.addEventListener('click', () => {
+  $$('#srcSeg button').forEach(x => x.classList.toggle('on', x === b));
+  draft.source = b.dataset.src;
+  draft.readonly = false;
+  const isGen = draft.source === 'generator';
+  $('#panelGenerator').classList.toggle('hidden', !isGen);
+  $('#panelFile').classList.toggle('hidden', isGen);
+  $('#imageOpts').classList.toggle('hidden', draft.source !== 'image');
+
+  const cfg = {
+    file: ['Pattern file', 'Tap to choose a file', '.thr, .txt or theta/rho text', '.thr,.txt,.csv,text/plain'],
+    svg: ['SVG artwork', 'Tap to choose an SVG', 'Line art works best; fills are traced as outlines', '.svg,image/svg+xml'],
+    image: ['Photo', 'Tap to choose a photo', 'Rendered as a halftone spiral', 'image/*'],
+  }[draft.source];
+  if (cfg) {
+    $('#fileTitle').textContent = cfg[0];
+    $('#dropLabel').textContent = cfg[1];
+    $('#dropHint').textContent = cfg[2];
+    $('#fileInput').setAttribute('accept', cfg[3]);
+  }
+  if (isGen) renderGenParams();
+  else { draft.rows = null; draft.points = null; $('#fileInfo').textContent = ''; paintPreview(); showStats(); }
+}));
+
+const fileInput = $('#fileInput');
+$('#dropZone').addEventListener('click', () => fileInput.click());
+['dragover', 'dragenter'].forEach(ev => $('#dropZone').addEventListener(ev, e => {
+  e.preventDefault(); $('#dropZone').classList.add('over');
+}));
+['dragleave', 'drop'].forEach(ev => $('#dropZone').addEventListener(ev, e => {
+  e.preventDefault(); $('#dropZone').classList.remove('over');
+}));
+$('#dropZone').addEventListener('drop', e => {
+  const f = e.dataTransfer?.files?.[0];
+  if (f) handleFile(f);
+});
+fileInput.addEventListener('change', () => { if (fileInput.files[0]) handleFile(fileInput.files[0]); });
+
+async function handleFile(file) {
+  try {
+    draft.sourceName = file.name;
+    if (draft.source === 'image') {
+      $('#fileInfo').textContent = `${file.name} — tracing…`;
+      draft.rows = await S.imageToRows(file, imageOptions());
+      $('#fileInfo').textContent = `${file.name} — ${fmt(draft.rows.length)} samples`;
+    } else if (draft.source === 'svg') {
+      const text = await file.text();
+      $('#fileInfo').textContent = `${file.name} — tracing…`;
+      draft.rows = S.svgToRows(text, { sampleStep: 1.2, dropDecorative: true });
+      $('#fileInfo').textContent = `${file.name} — ${fmt(draft.rows.length)} points traced`;
+    } else {
+      const text = await file.text();
+      const sniff = C.sniffFormat(text);
+      if (sniff.kind === 'empty') throw new Error('no coordinates found in that file');
+      draft.rows = sniff.rows;
+      draft.sniff = sniff;
+      $('#fileInfo').textContent =
+        `${file.name} — ${fmt(sniff.rows.length)} rows, read as ${sniff.kind === 'drift-upload'
+          ? 'an already-converted Drift file' : `theta/rho in ${sniff.thetaUnit}`}`;
+    }
+    if (!$('#pname').value.trim()) {
+      $('#pname').value = file.name.replace(/\.[^.]+$/, '').slice(0, 40);
+    }
+    scheduleBuild();
+  } catch (e) {
+    draft.rows = null;
+    $('#fileInfo').textContent = '';
+    toast(e.message || 'Could not read that file', true);
+    paintPreview();
+  }
+}
+
+function imageOptions() {
+  return {
+    turns: Number($('#imgTurns').value),
+    amplitude: Number($('#imgAmp').value) / 100,
+    invert: $('#swInvert').classList.contains('on'),
+  };
+}
+$('#imgTurns').addEventListener('input', () => { $('#imgTurnsVal').textContent = $('#imgTurns').value; });
+$('#imgAmp').addEventListener('input', () => { $('#imgAmpVal').textContent = (Number($('#imgAmp').value) / 100).toFixed(2); });
+let imgRetrace = null;
+const retraceImage = () => {
+  clearTimeout(imgRetrace);
+  imgRetrace = setTimeout(() => { if (fileInput.files[0] && draft.source === 'image') handleFile(fileInput.files[0]); }, 400);
+};
+$('#imgTurns').addEventListener('change', retraceImage);
+$('#imgAmp').addEventListener('change', retraceImage);
+bindSwitch($('#swInvert'), false, retraceImage);
+
+// ---------------------------------------------------------------- studio: calibration
+
+bindSlider('#rot', '#rotVal', v => `${v}°`, v => { persist({ rotationDeg: v }); scheduleBuild(); });
+bindSlider('#mp', '#mpVal', v => fmt(v), v => { persist({ maxPoints: v }); scheduleBuild(); });
+bindSwitch($('#swMirror'), settings.reverseWinding, v => { persist({ reverseWinding: v }); scheduleBuild(); });
+
+$('#rot').value = settings.rotationDeg;
+$('#rotVal').textContent = `${settings.rotationDeg}°`;
+$('#mp').value = settings.maxPoints;
+$('#mpVal').textContent = fmt(settings.maxPoints);
+
+// ---------------------------------------------------------------- studio: build
+
+let buildTimer = null;
+function scheduleBuild() {
+  clearTimeout(buildTimer);
+  buildTimer = setTimeout(build, 170);
+}
+
+function build() {
+  if (draft.readonly) { paintPreview(); showStats(); return; }
+  try {
+    let rows = draft.rows;
+    if (draft.source === 'generator') {
+      rows = S.buildGenerator(genSel.value, genParamValues());
+      draft.sourceName = S.GENERATORS[genSel.value].label;
+      if (!$('#pname').value.trim()) $('#pname').value = draft.sourceName;
+    }
+    if (!rows || !rows.length) { draft.points = null; paintPreview(); showStats(); return; }
+
+    const sniff = draft.sniff;
+    const opts = {
+      thetaUnit: draft.source === 'file' && sniff ? sniff.thetaUnit : 'radians',
+      rhoMode: draft.source === 'file' && sniff ? sniff.rhoMode : 'normalized',
+      rhoMaxOut: C.RHO_MAX_OUT,
+      thetaOffsetDeg: Number($('#rot').value),
+      reverseWinding: $('#swMirror').classList.contains('on'),
+      maxPoints: Number($('#mp').value),
+      perimeterSmoothing: true,
+      mode: 'visual-sync',
+    };
+    if (opts.rhoMode === 'absolute' && sniff?.maxR) {
+      // Scale an absolute-radius source onto the table's full working circle.
+      opts.rhoScale = C.RHO_MAX_OUT / sniff.maxR;
+    }
+
+    const { points, stats } = C.convertRows(rows, opts);
+    draft.points = points;
+    draft.stats = stats;
+    paintPreview();
+    showStats();
+    refreshUploadButtons();
+  } catch (e) {
+    toast(e.message || 'Could not build that pattern', true);
+    draft.points = null;
+    paintPreview(); showStats();
+  }
+}
+
+function showStats() {
+  const s = draft.stats;
+  if (!draft.points || !s) {
+    ['#stPoints', '#stPackets', '#stTime', '#stSeams'].forEach(i => { $(i).textContent = '—'; $(i).className = 'v'; });
+    return;
+  }
+  $('#stPoints').textContent = fmt(s.outputPoints);
+  $('#stPackets').textContent = fmt(s.packetCount);
+
+  const cadence = s.packetCount >= TIMING.largePatternThresholdPackets
+    ? TIMING.largePatternCadence : TIMING.uploadCadence;
+  const secs = s.packetCount * cadence + 4;
+  $('#stTime').textContent = secs < 90 ? `~${Math.round(secs)}s` : `~${Math.round(secs / 60)} min`;
+
+  const seams = s.branchSwitches ?? 0;
+  const el = $('#stSeams');
+  el.textContent = String(seams);
+  el.className = 'v' + (seams > 160 ? ' bad' : seams > 40 ? ' warn' : '');
+  el.title = 'Points where the angle lane has to jump. High counts can leave visible sweep marks.';
+}
+
+function paintPreview() {
+  const token = ++renderToken;
+  const canvas = $('#pvCanvas');
+  const overlay = $('#pvOverlay');
+  if (!draft.points || !draft.points.length) {
+    canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+    overlay.textContent = draft.source === 'generator'
+      ? 'Adjust the generator to see a preview'
+      : 'Choose a file to see a preview';
+    overlay.classList.remove('hidden');
+    return;
+  }
+  if (previewMode === 'path') {
+    overlay.classList.add('hidden');
+    V.renderPath(canvas, draft.points, { lineWidth: 1.1, stroke: 'rgba(38,32,24,.92)', background: '#dccfb6' });
+    return;
+  }
+  overlay.textContent = 'Raking the sand…';
+  overlay.classList.remove('hidden');
+  // Let the overlay paint before the (synchronous) height-field pass.
+  setTimeout(() => {
+    if (token !== renderToken) return;
+    try {
+      const small = Math.min(window.innerWidth, window.innerHeight) < 420;
+      V.renderSand(canvas, draft.points, { grid: small ? 360 : 460 });
+      overlay.classList.add('hidden');
+    } catch (e) {
+      overlay.textContent = 'Preview failed: ' + e.message;
+    }
+  }, 30);
+}
+
+$$('.pv .mode button').forEach(b => b.addEventListener('click', () => {
+  $$('.pv .mode button').forEach(x => x.classList.toggle('on', x === b));
+  previewMode = b.dataset.mode;
+  persist({ previewMode });
+  paintPreview();
+}));
+if (previewMode === 'path') {
+  $$('.pv .mode button').forEach(x => x.classList.toggle('on', x.dataset.mode === 'path'));
+}
+
+// ---------------------------------------------------------------- studio: upload
+
+function refreshUploadButtons() {
+  const ok = table.connected && !!draft.points?.length && !draft.busy;
+  $('#btnUpload').disabled = !ok;
+  $('#btnUploadStart').disabled = !ok;
+}
+
+function suggestSlot() {
+  const next = DB.nextFreeSlot(table.patternIds, records);
+  if (next) $('#slot').value = next;
+}
+
+async function doUpload(thenPlay) {
+  if (!draft.points?.length) return;
+  const slot = Number($('#slot').value);
+  if (!Number.isInteger(slot) || slot < 1 || slot > 600) { toast('Slot must be 1–600', true); return; }
+
+  const occupied = table.patternIds.includes(slot);
+  if (occupied) {
+    const go = await confirmSheet('Overwrite slot?',
+      `Slot ${slot} already has a pattern on the table. Uploading replaces it.`, 'Overwrite');
+    if (!go) return;
+  }
+
+  const name = $('#pname').value.trim() || `Pattern ${slot}`;
+  draft.busy = true;
+  refreshUploadButtons();
+  uploadAbort = new AbortController();
+  $('#upBox').classList.remove('hidden');
+
+  try {
+    const result = await table.upload(slot, draft.points, {
+      signal: uploadAbort.signal,
+      onProgress: p => {
+        $('#upBar').style.width = `${(p.pct * 100).toFixed(1)}%`;
+        const phase = { begin: 'Opening slot', data: 'Sending', finalise: 'Finalising', verify: 'Verifying', done: 'Done' }[p.phase] || p.phase;
+        $('#upPhase').textContent = `${phase} · ${fmt(p.done)}/${fmt(p.total)} packets`;
+        $('#upEta').textContent = p.eta && p.phase === 'data'
+          ? `${Math.max(1, Math.round(p.eta))}s left` : `${Math.round(p.elapsed)}s`;
+      },
+    });
+
+    // Save geometry locally so the slot gets a name and a thumbnail.
+    const thumbCanvas = document.createElement('canvas');
+    thumbCanvas.width = 220; thumbCanvas.height = 220;
+    let thumb = null;
+    try { V.renderThumb(thumbCanvas, draft.points); thumb = thumbCanvas.toDataURL('image/webp', 0.7); } catch {}
+
+    await DB.putPattern({
+      slot, name, thumb,
+      pointCount: draft.points.length,
+      packetCount: result.packetCount,
+      source: draft.source,
+      sourceName: draft.sourceName,
+      geometry: DB.packGeometry(draft.points),
+      settings: {
+        rotationDeg: Number($('#rot').value),
+        reverseWinding: $('#swMirror').classList.contains('on'),
+      },
+      verified: result.verified,
+    });
+    await loadRecords();
+    renderGrid();
+
+    if (result.verified) toast(`Slot ${slot} uploaded in ${Math.round(result.seconds)}s`);
+    else toast('Upload finished but the table did not confirm it', true);
+
+    if (thenPlay) { await sleep(400); await playSlot(slot); }
+    suggestSlot();
+  } catch (e) {
+    toast(e.message || 'Upload failed', true);
+  } finally {
+    draft.busy = false;
+    uploadAbort = null;
+    refreshUploadButtons();
+    setTimeout(() => $('#upBox').classList.add('hidden'), 2500);
+  }
+}
+
+$('#btnUpload').addEventListener('click', () => doUpload(false));
+$('#btnUploadStart').addEventListener('click', () => doUpload(true));
+$('#btnCancelUp').addEventListener('click', () => {
+  uploadAbort?.abort();
+  toast('Cancelling…');
+});
+
+function confirmSheet(title, message, confirmLabel) {
+  return new Promise(resolve => {
+    openSheet(title, body => {
+      const note = document.createElement('div');
+      note.className = 'note';
+      note.style.marginBottom = '14px';
+      note.textContent = message;
+      body.appendChild(note);
+      const go = document.createElement('button');
+      go.className = 'btn primary full';
+      go.textContent = confirmLabel;
+      go.style.marginBottom = '8px';
+      go.addEventListener('click', () => { closeSheet(); resolve(true); });
+      const no = document.createElement('button');
+      no.className = 'btn ghost full';
+      no.textContent = 'Cancel';
+      no.addEventListener('click', () => { closeSheet(); resolve(false); });
+      body.append(go, no);
+    });
+  });
+}
+
+// ---------------------------------------------------------------- settings
+
+$('#namePrefix').value = settings.namePrefix || '';
+$('#namePrefix').addEventListener('change', () => persist({ namePrefix: $('#namePrefix').value.trim() }));
+
+$('#btnExport').addEventListener('click', async () => {
+  try {
+    const data = await DB.exportLibrary();
+    const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `drift-library-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    toast(`Exported ${data.patterns.length} patterns`);
+  } catch (e) { toast(e.message, true); }
+});
+
+$('#btnImport').addEventListener('click', () => $('#importInput').click());
+$('#importInput').addEventListener('change', async () => {
+  const f = $('#importInput').files[0];
+  if (!f) return;
+  try {
+    const n = await DB.importLibrary(JSON.parse(await f.text()));
+    settings = DB.loadSettings();
+    await loadRecords();
+    renderGrid();
+    toast(`Imported ${n} patterns`);
+  } catch (e) { toast(e.message, true); }
+});
+
+function buildRaw() {
+  const cmdTxt = $('#rawCmd').value.trim().replace(/^0x/i, '');
+  const payload = $('#rawPayload').value.trim().replace(/\s+/g, '').toUpperCase();
+  if (!/^[0-9a-fA-F]{1,2}$/.test(cmdTxt)) throw new Error('command must be one hex byte, e.g. 14');
+  if (payload && !/^[0-9A-F]+$/.test(payload)) throw new Error('payload must be hex');
+  if (payload.length % 2) throw new Error('payload needs an even number of hex digits');
+  return P.wrapCommand(parseInt(cmdTxt, 16), payload);
+}
+$('#btnRawPreview').addEventListener('click', () => {
+  try {
+    const f = buildRaw();
+    $('#rawOut').textContent = `${P.toHex(f)}   (${P.commandName(f)}, ${f.length} bytes)`;
+  } catch (e) { $('#rawOut').textContent = e.message; }
+});
+$('#btnRawSend').addEventListener('click', async () => {
+  try {
+    const f = buildRaw();
+    await table.send(f, { label: 'manual' });
+    $('#rawOut').textContent = `sent ${P.toHex(f)}`;
+    toast('Sent');
+  } catch (e) { toast(e.message, true); }
+});
+
+// ---------------------------------------------------------------- boot
+
+window.addEventListener('beforeunload', e => {
+  if (draft.busy) { e.preventDefault(); e.returnValue = ''; }
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && draft.busy) {
+    table.trace('UPLOAD', 'page hidden during upload - transfer may stall');
+  }
+});
+
+// Clear every cache layer and reload. The service worker, Cache Storage and
+// the HTTP cache all have to go, or a stale build survives a plain refresh.
+async function forceUpdate() {
+  toast('Clearing caches…');
+  try {
+    if ('serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map(r => r.unregister()));
+    }
+    if (window.caches) {
+      const keys = await caches.keys();
+      await Promise.all(keys.map(k => caches.delete(k)));
+    }
+  } catch { /* reload regardless */ }
+  const url = new URL(location.href);
+  url.searchParams.set('fresh', Date.now().toString(36));
+  location.replace(url.toString());
+}
+
+// Offline worker registration. The standalone single-file build strips the call
+// to this, since it ships without a sw.js beside it.
+async function registerWorker() {
+  if (!('serviceWorker' in navigator)) return;
+  try {
+    const reg = await navigator.serviceWorker.register('sw.js');
+    reg.addEventListener('updatefound', () => {
+      const sw = reg.installing;
+      sw?.addEventListener('statechange', () => {
+        if (sw.state === 'installed' && navigator.serviceWorker.controller) {
+          toast('Update ready — reopen the app');
+        }
+      });
+    });
+    reg.update().catch(() => {});
+  } catch { /* offline support is optional */ }
+}
+
+(async function boot() {
+  await loadRecords();
+  renderGenParams();
+  renderGrid();
+  updateSelectionUi();
+  setControlsEnabled(false);
+  $('#bri').value = settings.lastBrightness ?? 60;
+  $('#briVal').textContent = `${settings.lastBrightness ?? 60}%`;
+  suggestSlot();
+
+  $('#buildStamp').textContent = BUILD;
+  $('#btnForceUpdate').addEventListener('click', forceUpdate);
+
+  if (!DriftTable.available) {
+    setLink('idle', 'No Bluetooth');
+    $('#npSub').textContent = 'This browser cannot reach Bluetooth — Studio still works';
+  }
+
+  await registerWorker();
+})();
+
+</script>
 </body>
 </html>

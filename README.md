@@ -109,6 +109,14 @@ Settings → Export to back the library up to a JSON file.
 
 Nothing is sent anywhere. There is no server component.
 
+## Hosting build
+
+`dist/pages/` is the build to host: `index.html` with every module inlined, plus
+the worker, manifest and icons. One document means the offline cache can never
+hold a half-updated mix of two builds, which is what made an earlier multi-file
+deploy serve stale code after an update. Settings shows the running build stamp
+and has a **Force update** button that clears all three cache layers.
+
 ## Layout
 
 ```
