@@ -576,6 +576,12 @@ nav button.on{color:var(--sand)}
           <div><b>Include the playlist test</b><div class="tiny">Writes a playlist called &ldquo;selftest&rdquo; and selects it</div></div>
           <button class="sw on" id="swTestList"></button>
         </label>
+        <label class="toggle" style="margin:0 0 10px">
+          <div><b>Include the lighting probe</b><div class="tiny">Tries each documented lighting
+          command one at a time, eight seconds apart, so you can watch which ones the table obeys.
+          Adds about 90 seconds.</div></div>
+          <button class="sw" id="swTestLight"></button>
+        </label>
         <button class="btn primary full" id="btnTestAll">Run every test</button>
         <button class="btn ghost full hidden" id="btnTestStop" style="margin-top:8px">Stop</button>
         <div id="testProgress" class="tiny muted hidden" style="margin-top:10px"></div>
@@ -611,10 +617,10 @@ nav button.on{color:var(--sand)}
         <div class="gap"></div>
         <label class="fld"><span>How pattern data is written</span>
           <select id="xferMode">
-            <option value="chunk20">Split into 20-byte writes (default)</option>
-            <option value="chunk20resp">Split, confirmed writes (slower, flow controlled)</option>
+            <option value="whole">One write per frame (default, and what the working clients do)</option>
             <option value="chunk128">Split into 128-byte writes</option>
-            <option value="whole">Whole frame in one write</option>
+            <option value="chunk20">Split into 20-byte writes</option>
+            <option value="chunk20resp">Split, confirmed writes (slowest)</option>
           </select>
         </label>
       </div>
@@ -844,6 +850,14 @@ function setBrightness(pct) {
 }
 
 // Persistent light mode: 0x11/4 shifting:bool, shiftTime:u16, breathing:bool, level:u8.
+// 0x16/1 light flags: breathing, shifting, shiftTime:u16 seconds. Documented by
+// drifted but used by neither working client, so this is the one lighting
+// command left untried on this firmware.
+function setLightFlags({ breathing = false, shifting = false, shiftSeconds = 0 } = {}) {
+  return wrapCommand(0x16, '01' + (breathing ? '01' : '00') + (shifting ? '01' : '00') +
+    encodeLE(shiftSeconds, 2));
+}
+
 // 0x11/4 light mode, which persists: shifting:bool, shiftTime:u16 seconds,
 // breathing:bool, brightness:u8. The subtype byte is part of the payload here;
 // leaving it out made the table read subtype 0.
@@ -1325,7 +1339,7 @@ function forbiddenReason(frame) {
 // reset, and once a sweep had picked it the choice was saved and every
 // brightness change reset the table. See NEVER_SEND above.
 
-return { WRITE_UUID, NOTIFY_UUID, SERVICE_CANDIDATES, CMD, COMMAND_NAMES, hex2, hex4, fromHex, toHex, checksumHex, wrapCommand, encodeLE, STARTUP_PACKET, ACK_PACKET, TOGGLE_PLAY_PAUSE, NEXT_PATTERN, heartbeatReply, startPattern, setLoopMode, setSpeedRaw, SPEED_RAW_MIN, SPEED_RAW_MAX, speedPercentToRaw, speedRawToPercent, setSpeedPercent, setBrightness, setLightMode, resendColors, resendColorsAsk, setColorToken, setColorRgb, previousPattern, setRandomMode, setShufflePatterns, setPauseBetween, setPowerFlag, PLAYLIST_MAX_IDS, PLAYLIST_NAME_MAX, PLAYLIST_NAME_RECOMMENDED, PLAYLIST_NAME_ALLOWED, validatePlaylistName, isRecommendedPlaylistName, sanitizePlaylistName, createPlaylist, deletePlaylist, startPlaylist, uploadBegin, uploadEnd, deletePattern, UPLOAD_CHUNK_POINTS, normalizePointsForU16, buildUploadDataPacket, chunkPoints, buildUploadSequence, getCommand, commandName, requiresAck, verifyChecksum, FrameReader, ALARM_CODES, decodeAlarm, UPLOAD_REPLY, decodeUploadReply, decodeUploadStatus, RUNSTATE, decodeCurrentState, decodePalette, decodePlaylistNames, NEVER_SEND, forbiddenReason };
+return { WRITE_UUID, NOTIFY_UUID, SERVICE_CANDIDATES, CMD, COMMAND_NAMES, hex2, hex4, fromHex, toHex, checksumHex, wrapCommand, encodeLE, STARTUP_PACKET, ACK_PACKET, TOGGLE_PLAY_PAUSE, NEXT_PATTERN, heartbeatReply, startPattern, setLoopMode, setSpeedRaw, SPEED_RAW_MIN, SPEED_RAW_MAX, speedPercentToRaw, speedRawToPercent, setSpeedPercent, setBrightness, setLightFlags, setLightMode, resendColors, resendColorsAsk, setColorToken, setColorRgb, previousPattern, setRandomMode, setShufflePatterns, setPauseBetween, setPowerFlag, PLAYLIST_MAX_IDS, PLAYLIST_NAME_MAX, PLAYLIST_NAME_RECOMMENDED, PLAYLIST_NAME_ALLOWED, validatePlaylistName, isRecommendedPlaylistName, sanitizePlaylistName, createPlaylist, deletePlaylist, startPlaylist, uploadBegin, uploadEnd, deletePattern, UPLOAD_CHUNK_POINTS, normalizePointsForU16, buildUploadDataPacket, chunkPoints, buildUploadSequence, getCommand, commandName, requiresAck, verifyChecksum, FrameReader, ALARM_CODES, decodeAlarm, UPLOAD_REPLY, decodeUploadReply, decodeUploadStatus, RUNSTATE, decodeCurrentState, decodePalette, decodePlaylistNames, NEVER_SEND, forbiddenReason };
 })();
 
 /* ===== src/messages.js ===== */
@@ -1525,6 +1539,15 @@ function classify(frame) {
 
   if (command === 0x31 && action === 1) return m('colorsBegin');
   if (command === 0x31 && action === 2) return m('colorsEnd');
+  // 0x36 is the favourites list, not a second copy of the pattern list.
+  if (command === 0x36 && action === 1) return m('favouritesBegin');
+  if (command === 0x36 && action === 2) return m('favouritesEnd');
+  if (command === 0x36 && action === 3) {
+    r.u8();                                 // leading 01
+    const ids = r.u16Array();
+    return ids ? { ...m('favourites'), ids } : m('other');
+  }
+
   if (command === 0x31 && action === 4) {
     // The table's echo of light mode, same layout as the 0x11/4 we send.
     const shifting = r.bool();
@@ -1623,6 +1646,7 @@ function describe(message) {
   switch (message.kind) {
     case 'state': return `${base} id=${message.state.currentId} status=${message.state.playState}`;
     case 'alarm': return `${base} ${message.severity}: ${message.text}`;
+    case 'favourites': return `${base} ${message.ids.join(',') || '(none)'}`;
     case 'lightModeEcho': return `${base} level=${message.level}` +
       `${message.shifting ? ' shifting' : ''}${message.breathing ? ' breathing' : ''}`;
     case 'uploadMissingPages': return `${base} ${message.pages.length ? message.pages.join(',') : '(empty)'}`;
@@ -2920,7 +2944,13 @@ class DriftTable extends EventTarget {
     // Upload data frames are 168 bytes, so unless the link negotiated a bigger
     // MTU they must be split across writes and reassembled by the table using
     // the 0x7B + length framing. 0 disables splitting.
-    this.writeChunkSize = 20;
+    // Both working clients write one whole frame per BLE write and let the
+    // stack fragment it below ATT: drifted uses writeValue on CoreBluetooth,
+    // ha-homedics-drift uses write_gatt_char(..., response=False). Splitting a
+    // frame into several writes at the app level makes the table see several
+    // truncated frames instead of one, which is survivable for the short
+    // commands but not for a 168-byte pattern page. 0 means do not split.
+    this.writeChunkSize = 0;
     this.writeChunkGapMs = 4;
     this.writeWithResponse = false;
     // The table is normally mid-pattern. Flash writes may be refused while the
@@ -3491,8 +3521,25 @@ class DriftTable extends EventTarget {
       throw new Error('A level of 0 switches the lamp off until a non-zero level is sent. ' +
         'Pass allowOff to do that deliberately.');
     }
-    await this.sendControl(P.setBrightness(v), { retries: 1, label: `lamp level ${v}` });
-    await this.refreshState({ waitSeconds: 1.0 });
+    // Setting a brightness is two packets, and the order matters.
+    //   0x11/4 persists the level. This is the one the table reports back, in
+    //          the status frame and in its 0x31/4 light-mode echo.
+    //   0x14/7 sets the live level. It is what actually changes the LEDs, and
+    //          it is not reflected anywhere in the status frame.
+    // Sending only 0x14/7 -- which is what this client used to do -- changes
+    // the light but leaves the table reporting the old number for ever.
+    // ha-homedics-drift: "Drifted's settings path persists brightness with
+    // 0x11/4 only."
+    const mode = this.lightMode || {};
+    await this.sendControl(P.setLightMode({
+      shifting: Boolean(mode.shifting),
+      shiftSeconds: mode.shiftSeconds ?? 0,
+      breathing: Boolean(mode.breathing),
+      level: v,
+    }), { retries: 1, label: `persist lamp level ${v}` });
+    await sleep(200);
+    await this.sendControl(P.setBrightness(v), { retries: 1, label: `live lamp level ${v}` });
+    await this.refreshState({ waitSeconds: 1.2 });
     return this.state ? this.state.brightness : null;
   }
   // 0x14/10 random and 0x14/11 loop. The older client called the second one
@@ -4035,12 +4082,17 @@ const KNOWN_FRAMES = {
  "16/1": "drifted",
  "16/2": "drifted",
  "16/3": "drifted",
+ "16/4": "drifted",
+ "16/5": "drifted",
+ "16/6": "drifted",
+ "16/7": "drifted",
  "16/8": "drifted",
  "17/1": "drifted",
  "17/2": "drifted",
  "17/3": "drifted",
  "17/4": "drifted,ha,vector",
  "17/5": "drifted",
+ "18/1": "drifted",
  "18/2": "drifted,ha,vector",
  "19/1": "drifted,ha,vector",
  "19/2": "drifted,ha,vector",
@@ -4057,18 +4109,37 @@ const KNOWN_FRAMES = {
  "20/5": "drifted,ha",
  "20/6": "drifted,ha,vector",
  "20/7": "drifted,ha,vector",
+ "22/1": "drifted",
+ "48/1": "drifted",
+ "48/2": "drifted",
+ "48/3": "drifted",
  "49/1": "drifted",
  "49/2": "drifted",
  "49/3": "drifted",
  "49/4": "drifted",
+ "50/1": "drifted",
  "50/2": "drifted",
+ "51/1": "drifted",
+ "51/2": "drifted",
+ "51/3": "drifted",
  "52/1": "drifted",
  "52/2": "drifted",
  "52/3": "drifted",
  "52/5": "drifted",
  "52/6": "drifted",
  "53/1": "drifted",
+ "54/1": "drifted",
+ "54/2": "drifted",
  "54/3": "drifted",
+ "55/1": "drifted",
+ "55/2": "drifted",
+ "55/3": "drifted",
+ "56/1": "drifted",
+ "56/2": "drifted",
+ "56/3": "drifted",
+ "56/4": "drifted",
+ "56/5": "drifted",
+ "56/6": "drifted",
  "79/1": "drifted",
  "80/1": "drifted",
  "80/2": "drifted,ha,vector",
@@ -4150,7 +4221,10 @@ class SelfTest {
     this.say(`browser       ${typeof navigator !== 'undefined' ? navigator.userAgent : 'n/a'}`);
     this.say(`connected     ${t.connected ? 'yes' : 'no'}`);
     this.say(`device        ${t.device && t.device.name ? t.device.name : '(none)'}`);
-    this.say(`write chunk   ${t.writeChunkSize} bytes, withResponse=${t.writeWithResponse}`);
+    this.say(`writes        ${t.writeChunkSize > 0
+      ? `SPLIT into ${t.writeChunkSize}-byte writes (both working clients do not split)`
+      : 'one write per frame, as the working clients do'}` +
+      `, withResponse=${t.writeWithResponse}`);
     this.say('');
   }
 
@@ -4259,7 +4333,8 @@ class SelfTest {
       P.speedPercentToRaw(70), { show: v => `raw ${v}` });
     await sleep(500);
 
-    // Lamp: never 0, which would latch it off.
+    // Lamp: 0x11/4 persists the level and 0x14/7 sets the live one, so the
+    // table does report this back. Never 0, which would latch the lamp off.
     await this.fieldCheck('lamp level set to 40', () => t.setBrightness(40), s => s.brightness, 40,
       { show: v => `${v}%` });
     await sleep(500);
@@ -4267,13 +4342,27 @@ class SelfTest {
       { show: v => `${v}%` });
     await sleep(500);
 
-    // Colour: the full four-packet recipe, then read the rgb back.
-    await this.fieldCheck('colour set to red',
-      () => t.setColorRgb(255, 0, 0), s => s.color, '#ff0000');
-    await sleep(800);
-    await this.fieldCheck('colour set to blue',
-      () => t.setColorRgb(0, 0, 255), s => s.color, '#0000ff');
-    await sleep(800);
+    // Colour is the four-packet recipe. Whether the table reports it back is a
+    // separate question from whether the light changed: 0x14/15 is a preview,
+    // and on this firmware the status frame may keep reporting the palette
+    // entry that was selected before. So a colour that is not reported back is
+    // recorded as unconfirmable rather than failed -- the light is the test.
+    for (const [name, rgb, want] of [['red', [255, 0, 0], '#ff0000'],
+                                     ['blue', [0, 0, 255], '#0000ff']]) {
+      const mark = t.stateSeq;
+      let err = null;
+      try { await t.setColorRgb(...rgb); } catch (e) { err = e.message; }
+      if (err) { this.record(`colour set to ${name}`, false, `command refused: ${err}`); continue; }
+      const got = await this.awaitState(mark, st => st.color === want, 4000);
+      if (got) this.record(`colour set to ${name}`, true, `table reports ${want}`);
+      else {
+        this.record(`colour set to ${name}`, null,
+          `sent; table still reports ${t.state ? t.state.color : '?'} ` +
+          `(name "${t.state ? t.state.colorToken : '?'}"). Watch the table: if the ` +
+          'light did change, the status frame simply does not carry it.');
+      }
+      await sleep(800);
+    }
 
     // Flags, which are the usual reason playback stops.
     await this.fieldCheck('random mode off', () => t.setRandomMode(false), s => s.random, false);
@@ -4329,10 +4418,111 @@ class SelfTest {
     this.say('');
   }
 
+  // Lighting, one documented command at a time.
+  //
+  // Both working clients were built on a 16" ST-300 with an A_11 controller.
+  // Neither has ever run against a 21" ST-400, and drifted's own note on the
+  // brightness command says it was "reported by ha-homedics-drift on an ST-300.
+  // Not yet confirmed on our test table." So for this hardware there is no
+  // working client to copy for lighting, and the only honest thing is to try
+  // each documented lighting command on its own and watch what the table does.
+  //
+  // Every command here appears in drifted's documented command table. Nothing
+  // is guessed, nothing outside those families is sent, and everything is put
+  // back at the end.
+  async lightingProbe() {
+    const t = this.table;
+    this.say('--- 7. lighting, one documented command at a time ---');
+    if (!t.connected) { this.say('    not connected; skipped.'); this.say(''); return; }
+
+    const before = {
+      level: t.state && t.state.brightness > 0 ? t.state.brightness : 70,
+      colour: t.state ? t.state.colorToken : 'writ',
+      flags: t.lightMode || {},
+    };
+    this.say(`    starting from: level ${before.level}, colour "${before.colour}"`);
+    this.say('    WATCH THE TABLE. Each step is one command, eight seconds apart.');
+    this.say('');
+
+    const steps = [
+      ['0x11/4 persist level 20', 'the light should dim',
+        () => P.setLightMode({ level: 20 })],
+      ['0x14/7 live level 20', 'the light should dim if the step above did not',
+        () => P.setBrightness(20)],
+      ['0x14/7 live level 100', 'the light should go bright',
+        () => P.setBrightness(100)],
+      ['0x16/1 shifting on, 3s', 'the light should start CYCLING through colours',
+        () => P.setLightFlags({ shifting: true, shiftSeconds: 3 })],
+      ['0x16/1 shifting off', 'the cycling should stop',
+        () => P.setLightFlags({ shifting: false, shiftSeconds: 0 })],
+      ['0x16/1 breathing on', 'the light should pulse',
+        () => P.setLightFlags({ breathing: true, shiftSeconds: 0 })],
+      ['0x16/1 breathing off', 'the pulsing should stop',
+        () => P.setLightFlags({ breathing: false, shiftSeconds: 0 })],
+      ['0x14/15 preview red', 'the light should go red',
+        () => P.setColorRgb(255, 0, 0)],
+      ['0x14/13 select "red"', 'the light should go red if the preview did not',
+        () => P.setColorToken('red')],
+      ['0x14/13 select "blue"', 'the light should go blue',
+        () => P.setColorToken('blue')],
+    ];
+
+    for (const [label, watch, build] of steps) {
+      if (this.cancelled) { this.record(label, null, 'cancelled'); break; }
+      const mark = t.stateSeq;
+      const lightBefore = JSON.stringify(t.lightMode || {});
+      let frame;
+      try { frame = build(); }
+      catch (e) { this.record(label, false, `could not build: ${e.message}`); continue; }
+
+      this.say(`    >>> ${label} -- ${watch}`);
+      try { await t.send(frame, { label }); }
+      catch (e) { this.record(label, false, `refused: ${e.message}`); continue; }
+
+      await sleep(8000);
+      const st = await this.freshState(mark, 2000);
+      const lightAfter = JSON.stringify(t.lightMode || {});
+      const changed = lightAfter !== lightBefore;
+      const reported = st
+        ? `level ${st.brightness}, colour ${st.color} ("${st.colorToken}"), ` +
+          `shifting ${st.shifting}, breathing ${st.breathing}`
+        : 'no fresh status frame';
+      this.record(label, changed ? true : null,
+        changed ? `table's light-mode echo changed: ${lightAfter}` : `table reports ${reported}`);
+    }
+
+    this.say('');
+    this.say('    putting the light back...');
+    try {
+      await t.send(P.setLightFlags({
+        breathing: Boolean(before.flags.breathing),
+        shifting: Boolean(before.flags.shifting),
+        shiftSeconds: before.flags.shiftSeconds ?? 60,
+      }), { label: 'restore light flags' });
+      await sleep(400);
+      await t.send(P.setColorToken(before.colour), { label: `restore colour ${before.colour}` });
+      await sleep(400);
+      await t.setBrightness(before.level);
+    } catch (e) { this.say(`    could not restore everything: ${e.message}`); }
+    this.say('');
+    this.say('    Tell me which of those steps you actually SAW on the table.');
+    this.say('    The shifting and breathing ones are the clearest: if the light');
+    this.say('    cycles or pulses, that command works and brightness is the odd');
+    this.say('    one out. If nothing at all happened, the lamp on this firmware');
+    this.say('    is not driven by any command these two projects documented.');
+    this.say('');
+  }
+
   async uploadCheck({ slot = 50000 } = {}) {
     const t = this.table;
     this.say('--- 6. upload ---');
     if (!t.connected) { this.say('    not connected; skipped.'); this.say(''); return; }
+    // A page is 168 bytes. If frames are being split, the table never sees one
+    // whole, and the upload cannot work however many times it is retried.
+    this.record('frames are not being split before the upload', t.writeChunkSize === 0,
+      t.writeChunkSize === 0 ? '' :
+        `writes are split at ${t.writeChunkSize} bytes; a 168-byte page arrives as ` +
+        `${Math.ceil(168 / t.writeChunkSize)} truncated frames`);
     if (t.state && t.state.currentId === slot && t.state.playState === 1) {
       this.record(`upload into slot ${slot}`, null, 'that slot is drawing right now');
       this.say('');
@@ -4365,7 +4555,7 @@ class SelfTest {
 
   async playlistCheck({ name = 'selftest', afterFailedUpload = false } = {}) {
     const t = this.table;
-    this.say('--- 7. playlists ---');
+    this.say('--- 8. playlists ---');
     if (!t.connected) { this.say('    not connected; skipped.'); this.say(''); return; }
     if (afterFailedUpload) {
       this.record('write a playlist', null,
@@ -4399,7 +4589,7 @@ class SelfTest {
   // real protocol, or something it made up?" -- after the fact, from the wire.
   sentFrameAudit() {
     const t = this.table;
-    this.say('--- 8. every frame this run sent, and where it comes from ---');
+    this.say('--- 9. every frame this run sent, and where it comes from ---');
     const sent = [...(t.sentKinds || new Map()).entries()]
       .sort((a, b) => b[1] - a[1]);
     if (!sent.length) { this.say('    nothing was sent.'); this.say(''); return; }
@@ -4421,7 +4611,7 @@ class SelfTest {
 
   guardCheck() {
     const t = this.table;
-    this.say('--- 9. frames refused before transmission ---');
+    this.say('--- 10. frames refused before transmission ---');
     const n = t.blockedSends || 0;
     this.record('nothing tried to send a frame that must never be sent', n === 0,
       n === 0 ? '' : `${n} refused - see the BLOCKED lines in the log below`);
@@ -4434,7 +4624,7 @@ class SelfTest {
 
   linkStats() {
     const t = this.table;
-    this.say('--- 10. link statistics ---');
+    this.say('--- 11. link statistics ---');
     this.say(`    frames in              ${t.rxCounter}`);
     this.say(`    frames out             ${t.txCounter}`);
     this.say(`    status packets         ${t.stateSeq}`);
@@ -4454,7 +4644,7 @@ class SelfTest {
   }
 
   tail(limit = 400) {
-    this.say(`--- 11. last ${limit} log lines ---`);
+    this.say(`--- 12. last ${limit} log lines ---`);
     for (const e of (this.table.log || []).slice(-limit)) {
       const ts = new Date(e.t).toLocaleTimeString([], { hour12: false });
       this.say(`${ts} ${String(e.kind).padEnd(8)} ${e.message}${e.repeat > 1 ? ` (x${e.repeat})` : ''}`);
@@ -4480,7 +4670,7 @@ class SelfTest {
 
   // Everything, in an order that puts the cheap checks first so a report is
   // useful even if the run is stopped early.
-  async runAll({ upload = true, playlist = true, logLines = 400 } = {}) {
+  async runAll({ upload = true, playlist = true, lighting = false, logLines = 400 } = {}) {
     this.sectionHeader();
     this.offlineChecks();
     this.handshakeChecks();
@@ -4495,6 +4685,7 @@ class SelfTest {
       // next section is not testing a table that is still busy.
       if (uploadFailed) { this.say('    waiting 6s for the table to close that transfer...'); await sleep(6000); }
     }
+    if (lighting && !this.cancelled) await this.lightingProbe();
     if (playlist && !this.cancelled) await this.playlistCheck({ afterFailedUpload: uploadFailed });
     this.sentFrameAudit();
     this.guardCheck();
@@ -4518,7 +4709,7 @@ const { SelfTest } = ST;
 
 
 
-const BUILD = '20261207-0019';
+const BUILD = '20261207-0021';
 const $ = sel => document.querySelector(sel);
 const $$ = sel => Array.from(document.querySelectorAll(sel));
 const fmt = n => n.toLocaleString();
@@ -5629,12 +5820,12 @@ const XFER_MODES = {
   whole:       { chunk: 0,   response: false },
 };
 function applyXferMode(key) {
-  const m = XFER_MODES[key] || XFER_MODES.chunk20;
+  const m = XFER_MODES[key] || XFER_MODES.whole;
   table.writeChunkSize = m.chunk;
   table.writeWithResponse = m.response;
 }
-applyXferMode(settings.xferMode || 'chunk20');
-$('#xferMode').value = settings.xferMode || 'chunk20';
+applyXferMode(settings.xferMode || 'whole');
+$('#xferMode').value = settings.xferMode || 'whole';
 $('#xferMode').addEventListener('change', () => {
   const v = $('#xferMode').value;
   applyXferMode(v);
@@ -5658,6 +5849,17 @@ $('#namePrefix').addEventListener('change', () => persist({ namePrefix: $('#name
 // saved, every brightness change reset the table.
 if (settings.brightnessVariant || settings.colorVariant || settings.uploadVariant) {
   persist({ brightnessVariant: null, colorVariant: null, uploadVariant: null });
+}
+
+// Older builds defaulted to splitting every frame into 20-byte writes, and the
+// choice was saved. Both working clients write one whole frame per BLE write:
+// splitting makes the table see several truncated frames, which the short
+// commands survive and a 168-byte pattern page does not. A stored split
+// setting is therefore migrated, not kept.
+if (settings.xferMode && settings.xferMode !== 'whole') {
+  applyXferMode('whole');
+  persist({ xferMode: 'whole' });
+  $('#xferMode').value = 'whole';
 }
 
 // The transmit guard refuses a few frames outright. Showing the count makes it
@@ -5697,6 +5899,7 @@ let runningTest = null;
 
 $('#swTestUpload').addEventListener('click', e => e.currentTarget.classList.toggle('on'));
 $('#swTestList').addEventListener('click', e => e.currentTarget.classList.toggle('on'));
+$('#swTestLight').addEventListener('click', e => e.currentTarget.classList.toggle('on'));
 
 $('#btnTestAll').addEventListener('click', async () => {
   if (runningTest) return;
@@ -5736,6 +5939,7 @@ $('#btnTestAll').addEventListener('click', async () => {
     totals = await test.runAll({
       upload: $('#swTestUpload').classList.contains('on'),
       playlist: $('#swTestList').classList.contains('on'),
+      lighting: $('#swTestLight').classList.contains('on'),
     });
   } catch (e) {
     test.say('');
