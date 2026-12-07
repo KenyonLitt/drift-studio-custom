@@ -516,6 +516,28 @@ nav button.on{color:var(--sand)}
       </div>
 
       <div class="card">
+        <h2>Command sweep</h2>
+        <div class="note">Your firmware ignores some commands the reference client sends. These
+        try each plausible encoding in turn and keep whichever one the table visibly obeys.
+        Only command ids this protocol already uses are tried &mdash; blindly sweeping unknown
+        command bytes could hit something destructive in firmware.</div>
+        <div class="gap"></div>
+        <div class="row" style="gap:8px">
+          <button class="btn grow" id="btnSweepBright">Brightness</button>
+          <button class="btn grow" id="btnSweepColour">Colour</button>
+        </div>
+        <div class="gap"></div>
+        <label class="fld"><span>Free slot for the upload sweep</span>
+          <input type="number" id="sweepSlot" min="1" max="600" value="40"></label>
+        <button class="btn full" id="btnSweepUpload">Upload encoding</button>
+        <div id="sweepOut" class="log mono hidden" style="margin-top:12px;max-height:300px"></div>
+        <button class="btn ghost full hidden" id="btnCopySweep" style="margin-top:8px">Copy result</button>
+        <div class="row between tiny" style="margin-top:12px">
+          <span class="muted">Adopted encodings</span><span class="mono" id="adopted">defaults</span>
+        </div>
+      </div>
+
+      <div class="card">
         <h2>Diagnostics report</h2>
         <div class="note">Runs each command on its own and reports whether the table's own status
         actually changed. Takes about a minute and will move the table. Send me the result.</div>
@@ -857,10 +879,12 @@ function chunkPoints(points, size = UPLOAD_CHUNK_POINTS) {
   return out;
 }
 
-function buildUploadSequence(patternId, points) {
+function buildUploadSequence(patternId, points, variant = null) {
+  const first = variant && variant.first != null ? variant.first : 0x53;
+  const rest = variant && variant.rest != null ? variant.rest : 0x53;
   const chunks = chunkPoints(normalizePointsForU16(points));
   const frames = [uploadBegin(patternId, chunks.length)];
-  chunks.forEach((chunk, i) => frames.push(buildUploadDataPacket(i + 1, chunk, 0x53)));
+  chunks.forEach((chunk, i) => frames.push(buildUploadDataPacket(i + 1, chunk, i === 0 ? first : rest)));
   frames.push(uploadEnd(patternId, chunks.length));
   return { frames, packetCount: chunks.length };
 }
@@ -1086,7 +1110,67 @@ function decodePlaylistNames(frame) {
   return out;
 }
 
-return { WRITE_UUID, NOTIFY_UUID, SERVICE_CANDIDATES, CMD, COMMAND_NAMES, hex2, hex4, fromHex, toHex, checksumHex, wrapCommand, encodeLE, STARTUP_PACKET, ACK_PACKET, TOGGLE_PLAY_PAUSE, NEXT_PATTERN, heartbeatReply, startPattern, startDraw, setSpeedRaw, SPEED_RAW_MIN, SPEED_RAW_MAX, speedPercentToRaw, speedRawToPercent, setSpeedPercent, setBrightness, resendColors, resendColorsAsk, setColorToken, setColorRgb, setShufflePatterns, setPauseBetween, createPlaylist, deletePlaylist, startPlaylist, uploadBegin, uploadEnd, deletePattern, UPLOAD_CHUNK_POINTS, normalizePointsForU16, buildUploadDataPacket, chunkPoints, buildUploadSequence, getCommand, commandName, requiresAck, verifyChecksum, FrameReader, decodeUploadStatus, ImageIdStream, RUNSTATE, decodeCurrentState, decodePalette, decodePlaylistNames };
+
+// ---------------------------------------------------------------- variants
+//
+// Firmware generations disagree about how some commands are encoded. The
+// reference client was written against A_11; A_15 ignores its brightness and
+// upload frames while honouring the same start/play/next commands. Rather than
+// guess, these candidate encodings are tried one at a time and checked against
+// what the table reports back in its state frame.
+//
+// Deliberately conservative: every candidate reuses a command id this protocol
+// is already known to use. Sweeping arbitrary command bytes risks hitting
+// something destructive in firmware, so it is not done.
+
+const BRIGHTNESS_VARIANTS = [
+  { id: 'ref-0x11-last',  note: 'reference client: 0x11, value last',
+    build: v => wrapCommand(0x11, '04000F0000' + hex2(v)) },
+  { id: 'mirror-0x11',    note: 'mirrors the table report: 0x11, value at index 2',
+    build: v => wrapCommand(0x11, '0400' + hex2(v) + '000046') },
+  { id: 'mirror-0x31',    note: 'mirrors the report, on 0x31',
+    build: v => wrapCommand(0x31, '0400' + hex2(v) + '000046') },
+  { id: 'short-0x11',     note: '0x11 subtype 04, value only',
+    build: v => wrapCommand(0x11, '0400' + hex2(v)) },
+  { id: 'short-0x31',     note: '0x31 subtype 04, value only',
+    build: v => wrapCommand(0x31, '0400' + hex2(v)) },
+  { id: 'mirror-zero',    note: '0x11, value at index 2, trailing zero',
+    build: v => wrapCommand(0x11, '0400' + hex2(v) + '000000') },
+  { id: 'bare-0x11',      note: '0x11 subtype 04 then value',
+    build: v => wrapCommand(0x11, '04' + hex2(v)) },
+  { id: 'on-0x14',        note: '0x14 subtype 0C (same family as play/start)',
+    build: v => wrapCommand(0x14, '0C' + hex2(v)) },
+  { id: 'on-0x14-0e',     note: '0x14 subtype 0E',
+    build: v => wrapCommand(0x14, '0E' + hex2(v)) },
+];
+
+const tokenHex = t => Array.from(t).map(c => hex2(c.charCodeAt(0))).join('');
+
+const COLOR_VARIANTS = [
+  { id: 'ref-0x14-0d',    note: 'reference client: 0x14 0D token NUL',
+    build: t => wrapCommand(0x14, '0D' + tokenHex(t) + '00') },
+  { id: 'no-nul',         note: '0x14 0D token, no terminator',
+    build: t => wrapCommand(0x14, '0D' + tokenHex(t)) },
+  { id: 'padded4',        note: '0x14 0D token padded to 4 chars',
+    build: t => wrapCommand(0x14, '0D' + tokenHex(t.padEnd(4, ' ')) + '00') },
+  { id: 'on-0x31',        note: '0x31 subtype 01, token',
+    build: t => wrapCommand(0x31, '01' + tokenHex(t) + '00') },
+  { id: 'on-0x11',        note: '0x11 subtype 0D, token',
+    build: t => wrapCommand(0x11, '0D' + tokenHex(t) + '00') },
+  { id: 'index-0x14',     note: '0x14 0D with a palette index instead of a name',
+    build: (t, i = 0) => wrapCommand(0x14, '0D' + hex2(i)) },
+];
+
+// The command table names 0x52 and 0xD3 alongside 0x53 for upload data. Only
+// 0x53 was ever used; the others may be what this firmware expects.
+const UPLOAD_DATA_VARIANTS = [
+  { id: '0x53',        note: 'all data packets as 0x53 (reference)', first: 0x53, rest: 0x53 },
+  { id: '0xD3-first',  note: 'first packet 0xD3, remainder 0x53',    first: 0xd3, rest: 0x53 },
+  { id: '0x52',        note: 'all data packets as 0x52 (legacy)',    first: 0x52, rest: 0x52 },
+  { id: '0xD3-all',    note: 'all data packets as 0xD3',             first: 0xd3, rest: 0xd3 },
+];
+
+return { WRITE_UUID, NOTIFY_UUID, SERVICE_CANDIDATES, CMD, COMMAND_NAMES, hex2, hex4, fromHex, toHex, checksumHex, wrapCommand, encodeLE, STARTUP_PACKET, ACK_PACKET, TOGGLE_PLAY_PAUSE, NEXT_PATTERN, heartbeatReply, startPattern, startDraw, setSpeedRaw, SPEED_RAW_MIN, SPEED_RAW_MAX, speedPercentToRaw, speedRawToPercent, setSpeedPercent, setBrightness, resendColors, resendColorsAsk, setColorToken, setColorRgb, setShufflePatterns, setPauseBetween, createPlaylist, deletePlaylist, startPlaylist, uploadBegin, uploadEnd, deletePattern, UPLOAD_CHUNK_POINTS, normalizePointsForU16, buildUploadDataPacket, chunkPoints, buildUploadSequence, getCommand, commandName, requiresAck, verifyChecksum, FrameReader, decodeUploadStatus, ImageIdStream, RUNSTATE, decodeCurrentState, decodePalette, decodePlaylistNames, BRIGHTNESS_VARIANTS, COLOR_VARIANTS, UPLOAD_DATA_VARIANTS };
 })();
 
 /* ===== src/convert.js ===== */
@@ -2298,6 +2382,10 @@ class DriftTable extends EventTarget {
     // The table is normally mid-pattern. Flash writes may be refused while the
     // motors are running, so playback is paused for the transfer by default.
     this.pauseDuringUpload = true;
+    // Encoding chosen by a sweep, or null to use the reference client's.
+    this.brightnessVariant = null;
+    this.colorVariant = null;
+    this.uploadDataVariant = '0x53';
     this.inventory = [];
     this._chain = Promise.resolve();
     this._nudgeTimer = null;
@@ -2737,8 +2825,17 @@ class DriftTable extends EventTarget {
   async togglePlayPause() { await this.sendControl(P.TOGGLE_PLAY_PAUSE, { label: 'play/pause' }); }
   async next() { await this.sendControl(P.NEXT_PATTERN, { label: 'next' }); }
   async setSpeedPercent(pct) { await this.sendControl(P.setSpeedPercent(pct), { retries: 1, label: `speed ${pct}%` }); }
-  async setBrightness(pct) { await this.sendControl(P.setBrightness(pct), { retries: 1, label: `brightness ${pct}%` }); }
-  async setColorToken(tok) { await this.sendControl(P.setColorToken(tok), { retries: 1, label: `color ${tok}` }); }
+  async setBrightness(pct) {
+    const v = P.BRIGHTNESS_VARIANTS.find(x => x.id === this.brightnessVariant);
+    const frame = v ? v.build(Math.max(0, Math.min(100, Math.round(pct)))) : P.setBrightness(pct);
+    await this.sendControl(frame, { retries: 1, label: `brightness ${pct}%${v ? ` [${v.id}]` : ''}` });
+  }
+  async setColorToken(tok) {
+    const v = P.COLOR_VARIANTS.find(x => x.id === this.colorVariant);
+    const idx = (this.palette || []).findIndex(c => c.token === tok);
+    const frame = v ? v.build(tok, idx < 0 ? 0 : idx) : P.setColorToken(tok);
+    await this.sendControl(frame, { retries: 1, label: `color ${tok}${v ? ` [${v.id}]` : ''}` });
+  }
   async setColorRgb(r, g, b) { await this.sendControl(P.setColorRgb(r, g, b), { retries: 1, label: `rgb ${r},${g},${b}` }); }
   async setShuffle(on) { await this.sendControl(P.setShufflePatterns(on), { retries: 1, label: `shuffle ${on}` }); }
   async setPauseBetween(on) { await this.sendControl(P.setPauseBetween(on), { retries: 1, label: `pause-between ${on}` }); }
@@ -2796,6 +2893,131 @@ class DriftTable extends EventTarget {
     this._wakeLock = null;
   }
 
+  // -------------------------------------------------------------- sweeps
+
+  async _settleAck(ms) {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      await this.send(P.ACK_PACKET).catch(() => {});
+      await sleep(300);
+    }
+  }
+
+  // Try each candidate encoding and keep the one the table visibly obeys.
+  // Only encodings built from command ids this protocol already uses are sent.
+  async sweepBrightness({ onProgress = null } = {}) {
+    if (!this.connected) throw new Error('not connected');
+    const lines = [];
+    const say = t => { lines.push(t); onProgress?.(t, lines); };
+
+    await this.refreshState({ waitSeconds: 2 });
+    const original = this.state?.brightness;
+    if (typeof original !== 'number') {
+      say('Cannot sweep: this table is not reporting a brightness value.');
+      return { lines: lines.join('\n'), winner: null };
+    }
+    say(`Brightness sweep. Table currently reports ${original}.`);
+
+    let winner = null;
+    for (const variant of P.BRIGHTNESS_VARIANTS) {
+      const target = (this.state?.brightness ?? 60) > 50 ? 20 : 90;
+      try {
+        await this.sendControl(variant.build(target), { retries: 1, label: `sweep ${variant.id}` });
+      } catch (e) { say(`  ${variant.id}: send failed (${e.message})`); continue; }
+      await this._settleAck(2200);
+      const now = this.state?.brightness;
+      if (now === target) {
+        say(`  ${variant.id}: WORKS -> ${now}   (${variant.note})`);
+        winner = variant.id;
+        break;
+      }
+      say(`  ${variant.id}: no effect (still ${now})`);
+    }
+
+    if (winner) {
+      this.brightnessVariant = winner;
+      await this.setBrightness(original).catch(() => {});
+      say(`\nAdopted "${winner}" for brightness.`);
+    } else {
+      say('\nNo candidate changed the brightness this table reports.');
+    }
+    return { lines: lines.join('\n'), winner };
+  }
+
+  async sweepColour({ onProgress = null } = {}) {
+    if (!this.connected) throw new Error('not connected');
+    const lines = [];
+    const say = t => { lines.push(t); onProgress?.(t, lines); };
+
+    await this.refreshState({ waitSeconds: 2 });
+    const original = this.state?.colorToken;
+    const palette = this.palette || [];
+    if (!original) {
+      say('Cannot sweep: this table is not reporting a colour token.');
+      return { lines: lines.join('\n'), winner: null };
+    }
+    const target = palette.find(c => c.token !== original) || { token: 'red' };
+    const targetIdx = palette.findIndex(c => c.token === target.token);
+    say(`Colour sweep. Table currently reports "${original}", trying "${target.token}".`);
+
+    let winner = null;
+    for (const variant of P.COLOR_VARIANTS) {
+      try {
+        await this.sendControl(variant.build(target.token, targetIdx < 0 ? 1 : targetIdx),
+          { retries: 1, label: `sweep ${variant.id}` });
+      } catch (e) { say(`  ${variant.id}: send failed (${e.message})`); continue; }
+      await this._settleAck(2200);
+      const now = this.state?.colorToken;
+      if (now && now !== original) {
+        say(`  ${variant.id}: WORKS -> "${now}"   (${variant.note})`);
+        winner = variant.id;
+        break;
+      }
+      say(`  ${variant.id}: no effect (still "${now}")`);
+    }
+
+    if (winner) {
+      this.colorVariant = winner;
+      await this.setColorToken(original).catch(() => {});
+      say(`\nAdopted "${winner}" for colour.`);
+    } else {
+      say('\nNo candidate changed the colour this table reports.');
+    }
+    return { lines: lines.join('\n'), winner };
+  }
+
+  // Try each documented upload-data command id with a one-packet pattern.
+  async sweepUpload(slot, { onProgress = null } = {}) {
+    if (!this.connected) throw new Error('not connected');
+    const lines = [];
+    const say = t => { lines.push(t); onProgress?.(t, lines); };
+    if (!slot) { say('Pick a free slot first.'); return { lines: lines.join('\n'), winner: null }; }
+
+    const pts = [];
+    for (let i = 0; i < 40; i++) pts.push([Math.round(i * 9000), Math.round(40000 + i * 1200)]);
+
+    say(`Upload sweep into slot ${slot}, one packet per attempt.`);
+    let winner = null;
+    for (const variant of P.UPLOAD_DATA_VARIANTS) {
+      this.uploadDataVariant = variant.id;
+      say(`  trying ${variant.id} (${variant.note})`);
+      try {
+        const res = await this.upload(slot, pts, {});
+        if (res.verified) {
+          say(`    COMMITTED (marker=${res.commitMarker} present=${res.present})`);
+          winner = variant.id;
+          break;
+        }
+        say(`    no commit (marker=${res.commitMarker} present=${res.present})`);
+      } catch (e) {
+        say(`    failed: ${e.message}`);
+      }
+    }
+    if (winner) say(`\nAdopted "${winner}" for upload data.`);
+    else { this.uploadDataVariant = '0x53'; say('\nNo upload variant committed.'); }
+    return { lines: lines.join('\n'), winner };
+  }
+
   // -------------------------------------------------------------- diagnostics
 
   // Exercise each command in isolation and report what the table did about it.
@@ -2848,6 +3070,11 @@ class DriftTable extends EventTarget {
 
     say('COLOUR');
     const tokens = (this.palette || []).map(c => c.token);
+    if (!tokens.length) {
+      await this.refreshState({ waitSeconds: 2 });
+      tokens.push('red', 'blue', 'writ');
+      say('  (palette not reported yet; using known tokens)');
+    }
     for (const t of tokens.slice(0, 3)) {
       await probe(`token "${t}"`, () => this.setColorToken(t), colour);
     }
@@ -2903,7 +3130,9 @@ class DriftTable extends EventTarget {
     if (!this.connected) throw new Error('not connected');
     if (!points.length) throw new Error('pattern has no points');
 
-    const { frames, packetCount } = P.buildUploadSequence(patternId, points);
+    const variant = P.UPLOAD_DATA_VARIANTS.find(v => v.id === this.uploadDataVariant)
+      || P.UPLOAD_DATA_VARIANTS[0];
+    const { frames, packetCount } = P.buildUploadSequence(patternId, points, variant);
     const dataFrames = frames.slice(1, frames.length - 1);
     const large = packetCount >= TIMING.largePatternThresholdPackets;
     const cadence = (large ? TIMING.largePatternCadence : TIMING.uploadCadence) * 1000;
@@ -3028,7 +3257,7 @@ const { DriftTable, TIMING } = BLE;
 
 
 
-const BUILD = '20261206-2344';
+const BUILD = '20261206-2358';
 const $ = sel => document.querySelector(sel);
 const $$ = sel => Array.from(document.querySelectorAll(sel));
 const fmt = n => n.toLocaleString();
@@ -3890,7 +4119,11 @@ function refreshUploadButtons() {
 
 function suggestSlot() {
   const next = DB.nextFreeSlot(table.patternIds, records);
-  if (next) $('#slot').value = next;
+  if (next) {
+    $('#slot').value = next;
+    if ($('#diagSlot').value === '0') $('#diagSlot').value = next;
+    $('#sweepSlot').value = next;
+  }
 }
 
 async function doUpload(thenPlay) {
@@ -4020,6 +4253,57 @@ bindSwitch($('#swVerbose'), table.verbose, v => { table.verbose = v; persist({ v
 
 $('#namePrefix').value = settings.namePrefix || '';
 $('#namePrefix').addEventListener('change', () => persist({ namePrefix: $('#namePrefix').value.trim() }));
+
+// Adopted command encodings, learned by sweeping.
+table.brightnessVariant = settings.brightnessVariant || null;
+table.colorVariant = settings.colorVariant || null;
+table.uploadDataVariant = settings.uploadDataVariant || '0x53';
+
+function showAdopted() {
+  const bits = [
+    table.brightnessVariant ? `bright=${table.brightnessVariant}` : null,
+    table.colorVariant ? `colour=${table.colorVariant}` : null,
+    table.uploadDataVariant !== '0x53' ? `upload=${table.uploadDataVariant}` : null,
+  ].filter(Boolean);
+  $('#adopted').textContent = bits.length ? bits.join('  ') : 'defaults';
+}
+
+let sweepText = '';
+async function runSweep(btn, fn) {
+  if (!table.connected) { toast('Connect first', true); return; }
+  const out = $('#sweepOut');
+  out.classList.remove('hidden');
+  out.textContent = 'Sweeping…';
+  btn.disabled = true;
+  try {
+    const res = await fn((_l, all) => { out.textContent = all.join('\n'); out.scrollTop = out.scrollHeight; });
+    sweepText = res.lines;
+    persist({
+      brightnessVariant: table.brightnessVariant,
+      colorVariant: table.colorVariant,
+      uploadDataVariant: table.uploadDataVariant,
+    });
+    showAdopted();
+    $('#btnCopySweep').classList.remove('hidden');
+    toast(res.winner ? `Found: ${res.winner}` : 'No candidate worked', !res.winner);
+  } catch (e) {
+    out.textContent += `\n\nFAILED: ${e.message}`;
+    toast(e.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+$('#btnSweepBright').addEventListener('click', e =>
+  runSweep(e.target, p => table.sweepBrightness({ onProgress: p })));
+$('#btnSweepColour').addEventListener('click', e =>
+  runSweep(e.target, p => table.sweepColour({ onProgress: p })));
+$('#btnSweepUpload').addEventListener('click', e =>
+  runSweep(e.target, p => table.sweepUpload(Number($('#sweepSlot').value) || 0, { onProgress: p })));
+$('#btnCopySweep').addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText(sweepText); toast('Copied'); }
+  catch { toast('Could not copy', true); }
+});
+showAdopted();
 
 let diagText = '';
 $('#btnDiag').addEventListener('click', async () => {
