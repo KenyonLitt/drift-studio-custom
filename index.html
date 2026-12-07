@@ -813,8 +813,10 @@ function setSpeedRaw(raw) {
 
 const SPEED_RAW_MIN = 30;
 const SPEED_RAW_MAX = 75;
+// DriftedKit truncates rather than rounds here (UInt8(30 + fraction * 45)), so
+// 50% is raw 52, not 53. Matching it keeps the two clients in step.
 const speedPercentToRaw = pct =>
-  SPEED_RAW_MIN + Math.round((Math.max(0, Math.min(100, pct)) / 100) * (SPEED_RAW_MAX - SPEED_RAW_MIN));
+  Math.floor(SPEED_RAW_MIN + (Math.max(0, Math.min(100, pct)) / 100) * (SPEED_RAW_MAX - SPEED_RAW_MIN));
 const speedRawToPercent = raw =>
   Math.round(((Math.max(SPEED_RAW_MIN, Math.min(SPEED_RAW_MAX, raw)) - SPEED_RAW_MIN) /
     (SPEED_RAW_MAX - SPEED_RAW_MIN)) * 100);
@@ -1003,27 +1005,45 @@ const requiresAck = p => ACK_COMMANDS.has(getCommand(p));
 
 function verifyChecksum(frame) {
   if (!frame || frame.length < 4) return false;
+  const want = frame[frame.length - 1];
   let total = 0;
   for (let i = 0; i < frame.length - 1; i++) total += frame[i];
-  return (total & 0xff) === frame[frame.length - 1];
+  if ((total & 0xff) === want) return true;
+  // Also accept it computed with the ack bit cleared, as the HoMedics app does.
+  const stripped = total - frame[2] + (frame[2] & 0x7f);
+  return (stripped & 0xff) === want;
 }
 
 // Tolerant frame splitter: notifications usually arrive whole, but this copes
 // with coalesced or fragmented deliveries on small MTUs.
 class FrameReader {
-  constructor() { this.buf = []; }
+  constructor() { this.buf = []; this.droppedBytes = 0; this.checksumFailures = 0; }
+
+  // Port of DriftedKit's PacketParser.feed. A frame whose checksum does not add
+  // up is treated as a lost byte: drop one and resync on the next 0x7B, rather
+  // than trusting the length field of something that may not be a frame.
   push(bytes) {
     for (const b of bytes) this.buf.push(b);
     const frames = [];
-    while (this.buf.length >= 2) {
-      if (this.buf[0] !== 0x7b) { this.buf.shift(); continue; }
+    while (true) {
+      const start = this.buf.indexOf(0x7b);
+      if (start > 0) { this.droppedBytes += start; this.buf.splice(0, start); }
+      else if (start < 0) { this.droppedBytes += this.buf.length; this.buf.length = 0; }
+      if (this.buf.length < 2) break;
       const len = this.buf[1];
-      if (len < 4) { this.buf.shift(); continue; }
+      if (len < 4) { this.buf.shift(); this.droppedBytes++; continue; }
       if (this.buf.length < len) break;
-      frames.push(new Uint8Array(this.buf.slice(0, len)));
-      this.buf.splice(0, len);
+      const raw = new Uint8Array(this.buf.slice(0, len));
+      if (verifyChecksum(raw)) {
+        this.buf.splice(0, len);
+        frames.push(raw);
+      } else {
+        this.checksumFailures++;
+        this.buf.shift();
+        this.droppedBytes++;
+      }
     }
-    if (this.buf.length > 4096) this.buf = [];
+    if (this.buf.length > 4096) { this.droppedBytes += this.buf.length; this.buf.length = 0; }
     return frames;
   }
 }
@@ -1097,60 +1117,10 @@ function decodeUploadStatus(frame) {
 }
 
 // 0x33 stream: 0x01 begin, 0x03 data (LE16 ids after a 3-byte header), 0x02 end.
-class ImageIdStream {
-  constructor() { this.active = false; this.buffer = []; this.snapshot = null; this.counter = 0; this.variant = []; }
-  ingest(frame) {
-    if (!frame || frame.length < 5) return false;
-    const cmd = frame[2], subtype = frame[3];
-
-    // Variant streams: a count byte then packed LE16 ids, closed by subtype 2.
-    if (cmd === 0x37 || cmd === 0xb7) {
-      if (subtype === 0x01 && frame.length >= 6) {
-        const count = frame[4];
-        const data = frame.subarray(5, frame.length - 1);
-        const ids = [];
-        for (let i = 0; i < Math.min(count, data.length >> 1); i++) {
-          ids.push(data[i * 2] | (data[i * 2 + 1] << 8));
-        }
-        const before = this.variant.length;
-        for (const id of ids) if (!this.variant.includes(id)) this.variant.push(id);
-        return this.variant.length !== before;
-      }
-      return false;
-    }
-
-    if (cmd !== 0x33) return false;
-    if (subtype === 0x01) { this.active = true; this.buffer = []; return false; }
-    if (subtype === 0x03) {
-      if (!this.active) { this.active = true; this.buffer = []; }
-      const payload = frame.subarray(3, frame.length - 1);
-      if (payload.length < 3) return false;
-      const data = payload.subarray(3);
-      for (let i = 0; i + 1 < data.length; i += 2) this.buffer.push(data[i] | (data[i + 1] << 8));
-      return false;
-    }
-    if (subtype === 0x02) {
-      if (this.active) {
-        const seen = new Set(), deduped = [];
-        for (const id of this.buffer) { if (!seen.has(id)) { seen.add(id); deduped.push(id); } }
-        this.snapshot = deduped; this.counter++;
-      }
-      this.active = false; this.buffer = [];
-      return true;
-    }
-    return false;
-  }
-}
-
-const findSeq = (hay, needle, from = 0) => {
-  outer: for (let i = from; i <= hay.length - needle.length; i++) {
-    for (let j = 0; j < needle.length; j++) if (hay[i + j] !== needle[j]) continue outer;
-    return i;
-  }
-  return -1;
-};
-const le16 = (buf, i) => buf[i] | (buf[i + 1] << 8);
-
+// ImageIdStream used to live here. It tried to reconstruct the pattern list
+// from both 0x33 and 0x37 frames, but 0x37 is the alarm channel: the "ids" it
+// recovered from those frames were alarm codes. Stored patterns are now read
+// from 0x33 alone, in messages.js, the way the reference client reads them.
 const RUNSTATE = { 0: 'stopped', 1: 'playing', 2: 'paused' };
 
 const isDigit = b => b >= 0x30 && b <= 0x39;
@@ -1360,7 +1330,301 @@ const UPLOAD_DATA_VARIANTS = [
   { id: '0xD3-all',    note: 'all data packets as 0xD3',             first: 0xd3, rest: 0xd3 },
 ];
 
-return { WRITE_UUID, NOTIFY_UUID, SERVICE_CANDIDATES, CMD, COMMAND_NAMES, hex2, hex4, fromHex, toHex, checksumHex, wrapCommand, encodeLE, STARTUP_PACKET, ACK_PACKET, TOGGLE_PLAY_PAUSE, NEXT_PATTERN, heartbeatReply, startPattern, setLoopMode, setSpeedRaw, SPEED_RAW_MIN, SPEED_RAW_MAX, speedPercentToRaw, speedRawToPercent, setSpeedPercent, setBrightness, setLightMode, resendColors, resendColorsAsk, setColorToken, setColorRgb, previousPattern, setRandomMode, setShufflePatterns, setPauseBetween, setPowerFlag, PLAYLIST_MAX_IDS, PLAYLIST_NAME_MAX, PLAYLIST_NAME_RECOMMENDED, PLAYLIST_NAME_ALLOWED, validatePlaylistName, isRecommendedPlaylistName, sanitizePlaylistName, createPlaylist, deletePlaylist, startPlaylist, uploadBegin, uploadEnd, deletePattern, UPLOAD_CHUNK_POINTS, normalizePointsForU16, buildUploadDataPacket, chunkPoints, buildUploadSequence, getCommand, commandName, requiresAck, verifyChecksum, FrameReader, ALARM_CODES, decodeAlarm, UPLOAD_REPLY, decodeUploadReply, decodeUploadStatus, ImageIdStream, RUNSTATE, decodeCurrentState, decodePalette, decodePlaylistNames, BRIGHTNESS_VARIANTS, COLOR_VARIANTS, UPLOAD_DATA_VARIANTS };
+return { WRITE_UUID, NOTIFY_UUID, SERVICE_CANDIDATES, CMD, COMMAND_NAMES, hex2, hex4, fromHex, toHex, checksumHex, wrapCommand, encodeLE, STARTUP_PACKET, ACK_PACKET, TOGGLE_PLAY_PAUSE, NEXT_PATTERN, heartbeatReply, startPattern, setLoopMode, setSpeedRaw, SPEED_RAW_MIN, SPEED_RAW_MAX, speedPercentToRaw, speedRawToPercent, setSpeedPercent, setBrightness, setLightMode, resendColors, resendColorsAsk, setColorToken, setColorRgb, previousPattern, setRandomMode, setShufflePatterns, setPauseBetween, setPowerFlag, PLAYLIST_MAX_IDS, PLAYLIST_NAME_MAX, PLAYLIST_NAME_RECOMMENDED, PLAYLIST_NAME_ALLOWED, validatePlaylistName, isRecommendedPlaylistName, sanitizePlaylistName, createPlaylist, deletePlaylist, startPlaylist, uploadBegin, uploadEnd, deletePattern, UPLOAD_CHUNK_POINTS, normalizePointsForU16, buildUploadDataPacket, chunkPoints, buildUploadSequence, getCommand, commandName, requiresAck, verifyChecksum, FrameReader, ALARM_CODES, decodeAlarm, UPLOAD_REPLY, decodeUploadReply, decodeUploadStatus, RUNSTATE, decodeCurrentState, decodePalette, decodePlaylistNames, BRIGHTNESS_VARIANTS, COLOR_VARIANTS, UPLOAD_DATA_VARIANTS };
+})();
+
+/* ===== src/messages.js ===== */
+const M = (() => {
+// Table -> client messages, and the reply each one expects.
+//
+// This is a port of DriftedKit's Packet.swift and Messages.swift from
+// github.com/joshlannin/drifted, a client known to drive this firmware. It
+// replaces a home-grown scheme that classified frames by their raw command
+// byte and answered them with a single throttled acknowledgement. Two notes
+// from that project's own source explain why the policy here is exact:
+//
+//   "Ack-bit packets are the table acknowledging *our* command. Replying to
+//    them in kind makes an endless time-request loop, and ignoring them makes
+//    the table resend 4x and restart the handshake (both observed on
+//    hardware)."
+//
+// So: every message that wants a reply gets one immediately, and which reply
+// depends on the message, never on a timer.
+
+const ACK_BIT = 0x80;
+
+// ------------------------------------------------------------------ framing
+
+// A frame is 7B | length | ackCmd | data... | checksum, where length counts the
+// whole frame and data usually begins with an action byte.
+function parsePacket(frame) {
+  if (!frame || frame.length < 4) return null;
+  const ackCmd = frame[2];
+  return {
+    command: ackCmd & ~ACK_BIT,
+    ack: (ackCmd & ACK_BIT) !== 0,
+    data: Array.from(frame.subarray(3, frame.length - 1)),
+    get action() { return this.data.length ? this.data[0] : null; },
+    get arguments() { return this.data.slice(1); },
+    raw: frame,
+  };
+}
+
+// The table computes its checksum over the frame as sent, but the HoMedics app
+// accepts it computed with the ack bit cleared too, so both are allowed here.
+// Rejecting the second form silently dropped valid frames.
+function checksumOk(frame) {
+  if (!frame || frame.length < 4) return false;
+  const want = frame[frame.length - 1];
+  let withBit = 0;
+  for (let i = 0; i < frame.length - 1; i++) withBit += frame[i];
+  if ((withBit & 0xff) === want) return true;
+  const stripped = withBit - frame[2] + (frame[2] & ~ACK_BIT);
+  return (stripped & 0xff) === want;
+}
+
+// ------------------------------------------------------------------ readers
+
+function reader(bytes) {
+  let i = 0;
+  return {
+    get atEnd() { return i >= bytes.length; },
+    u8() { return i < bytes.length ? bytes[i++] : null; },
+    bool() { const v = this.u8(); return v === null ? null : v !== 0; },
+    u16() {
+      if (i + 2 > bytes.length) return null;
+      const v = bytes[i] | (bytes[i + 1] << 8);
+      i += 2;
+      return v;
+    },
+    string() {
+      if (i > bytes.length) return null;
+      let end = i;
+      while (end < bytes.length && bytes[end] !== 0) end++;
+      const s = String.fromCharCode(...bytes.slice(i, end));
+      i = Math.min(end + 1, bytes.length + 1);
+      return s;
+    },
+    rgb() {
+      const r = this.u8(), g = this.u8(), b = this.u8();
+      return r === null || g === null || b === null ? null : { r, g, b };
+    },
+    u16Array() {
+      const n = this.u8();
+      if (n === null) return null;
+      const out = [];
+      for (let k = 0; k < n; k++) {
+        const v = this.u16();
+        if (v === null) return null;
+        out.push(v);
+      }
+      return out;
+    },
+  };
+}
+
+const hexColor = c => '#' + [c.r, c.g, c.b].map(v => v.toString(16).padStart(2, '0')).join('');
+
+// `page:u8, n:u8, n x (name:string, ids:u16 array)`. Null unless it uses the
+// payload exactly, so a frame shaped differently falls through to `other`.
+function parsePlaylists(r) {
+  const page = r.u8(), n = r.u8();
+  if (page === null || n === null) return null;
+  const out = [];
+  for (let k = 0; k < n; k++) {
+    const name = r.string(), ids = r.u16Array();
+    if (name === null || ids === null) return null;
+    out.push({ name, ids });
+  }
+  return r.atEnd ? { page, lists: out } : null;
+}
+
+// `start:u8, n:u8, n x (name:string, r, g, b)`.
+function parseColors(r) {
+  const start = r.u8(), n = r.u8();
+  if (start === null || n === null) return null;
+  const out = [];
+  for (let k = 0; k < n; k++) {
+    const name = r.string(), c = r.rgb();
+    if (name === null || c === null) return null;
+    out.push({ name, color: hexColor(c) });
+  }
+  return r.atEnd ? { start, colors: out } : null;
+}
+
+function parseState(r) {
+  const brightness = r.u8();
+  const colorName = r.string();
+  const rgb = r.rgb();
+  const speedRaw = r.u8();
+  const playlistId = r.string();
+  const patternId = r.u16();
+  const progress = r.u16();
+  if (brightness === null || colorName === null || rgb === null || speedRaw === null ||
+      playlistId === null || patternId === null || progress === null) return null;
+  const status = r.u8() ?? 0xff;
+  const random = r.bool() ?? false;
+  const loop = r.bool() ?? false;
+  const sleep = r.bool() ?? false;
+  const breathing = r.bool() ?? false;
+  const shifting = r.bool() ?? false;
+  const shiftSeconds = r.u16() ?? 0;
+  const controllerVersion = r.string();
+  r.bool(); r.u8();                        // aUpdate, aProgress
+  const driverVersion = r.string();
+  r.bool(); r.u8();                        // bUpdate, bProgress
+  const poweredOn = r.bool();
+  return {
+    brightness, colorName, colorToken: colorName, rgb, color: hexColor(rgb),
+    speedRaw, speedPct: Math.round(((Math.max(30, Math.min(75, speedRaw)) - 30) / 45) * 100),
+    playlistId, name: playlistId, isPlaylist: Boolean(playlistId),
+    currentId: patternId, patternId,
+    progressRaw: progress, progress, progressPct: Math.round(progress / 100),
+    playState: status, status,
+    runState: P.RUNSTATE[status] || `unknown(${status})`,
+    random, loop, sleep, breathing, shifting, shiftSeconds,
+    firmware: controllerVersion, controllerVersion, driverVersion,
+    poweredOn, powerOn: poweredOn,
+  };
+}
+
+// ------------------------------------------------------------------ messages
+
+const ALARM_CODE_NAMES = {
+  1: 'file queue full', 2: 'setting coordinates failed', 3: 'file download failed',
+  4: 'SD card full', 5: 'file already open', 6: 'too much file data lost',
+  8: 'motor driver error', 9: 'SD card init failed', 10: "can't open pattern file",
+  11: "can't read pattern file", 12: "can't close pattern file",
+  13: "can't delete pattern file", 14: 'file seek failed', 15: 'position reset failed',
+  16: 'homing failed', 17: "can't create received file", 19: 'receive queue error',
+};
+
+const ALARM_LEVELS = ['alarm', 'FATAL ERROR', 'error', 'warning'];
+
+// Classify a frame. `kind` names the message; unknown frames come back as
+// 'other' so the reply policy can decide by command family.
+function classify(frame) {
+  const p = parsePacket(frame);
+  if (!p) return null;
+  const r = reader(p.arguments);
+  const { command, action } = p;
+  const m = kind => ({ kind, packet: p });
+
+  if (command === 0x50 && action === 1) return m('waitingForConnection');
+  if (command === 0x50 && action === null) return m('confirm');
+  if (command === 0x4f && action === 1) return m('initComplete');
+  if (command === 0x32 && action === 2) return m('requestsTime');
+
+  if (command === 0x33 && action === 3) {
+    const page = r.u8() ?? 0;
+    return { ...m('storedPatterns'), page, ids: r.u16Array() ?? [] };
+  }
+  if (command === 0x33 && action === 1) return m('storedPatternsBegin');
+
+  if (command === 0x30 && action === 1) return m('playlistsBegin');
+  if (command === 0x30 && action === 2) return m('playlistsEnd');
+  if (command === 0x30 && action === 3) {
+    const parsed = parsePlaylists(r);
+    return parsed ? { ...m('playlists'), ...parsed } : m('other');
+  }
+
+  if (command === 0x31 && action === 1) return m('colorsBegin');
+  if (command === 0x31 && action === 2) return m('colorsEnd');
+  if (command === 0x31 && action === 3) {
+    const parsed = parseColors(r);
+    return parsed ? { ...m('colors'), ...parsed } : m('other');
+  }
+
+  if (command === 0x34) {
+    switch (action) {
+      case 1: return { ...m('uploadMissingPages'), pages: r.u16Array() ?? [] };
+      case 2: return { ...m('uploadStarted'), patternId: r.u16() ?? 0 };
+      case 3: return { ...m('uploadComplete'), patternId: r.u16() ?? 0 };
+      case 4: return { ...m('deleteComplete'), patternId: r.u16() ?? 0 };
+      case 5: return { ...m('uploadFailed'), patternId: r.u16() ?? 0 };
+      case 6: return { ...m('noStorage'), patternId: r.u16() ?? 0 };
+      default: return m('other');
+    }
+  }
+
+  if (command === 0x35 && action === 1) {
+    const s = parseState(r);
+    return s ? { ...m('state'), state: s } : m('other');
+  }
+
+  if (command === 0x37 && action >= 1 && action <= 3) {
+    const codes = r.u16Array() ?? [];
+    return {
+      ...m('alarm'), alarmKind: action, codes,
+      fatal: action === 1,
+      severity: ALARM_LEVELS[Math.min(action, 3)],
+      text: codes.map(c => `${c} ${ALARM_CODE_NAMES[c] || '?'}`).join(', '),
+    };
+  }
+
+  return m('other');
+}
+
+// ------------------------------------------------------------------ replies
+
+// Local time, as the table asks for it: two-digit year, zero-based month, and
+// a weekday where Monday is 1 and Sunday is 7.
+function currentTime(date = new Date()) {
+  const weekday = ((date.getDay() + 6) % 7) + 1;
+  return P.wrapCommand(0x12, '02' +
+    P.hex2(date.getFullYear() % 100) +
+    P.hex2(date.getMonth()) +
+    P.hex2(date.getDate()) +
+    P.hex2(date.getHours()) +
+    P.hex2(date.getMinutes()) +
+    P.hex2(date.getSeconds()) +
+    P.hex2(weekday));
+}
+
+const confirmConnection = (ok = true) => P.wrapCommand(0x50, '02' + (ok ? '01' : '00'));
+
+// 7B 04 D0 4F: command 0x50 with the ack bit and no action byte.
+const CONFIRM_DATA = new Uint8Array([0x7b, 0x04, 0xd0, 0x4f]);
+
+// The reply a message expects, or null for none. Families the HoMedics app does
+// not know are left unanswered, exactly as it leaves them.
+function replyFor(message) {
+  if (!message) return null;
+
+  // An ack-bit frame is the table acknowledging something we sent. It wants a
+  // plain confirm back -- but never answer a confirm with a confirm.
+  if (message.packet.ack) {
+    return message.kind === 'confirm' ? null : CONFIRM_DATA;
+  }
+
+  switch (message.kind) {
+    case 'waitingForConnection': return confirmConnection(true);
+    case 'requestsTime': return currentTime();
+    case 'confirm': return null;
+    case 'other': {
+      const c = message.packet.command;
+      return c >= 0x30 && c <= 0x38 ? CONFIRM_DATA : null;
+    }
+    default: return CONFIRM_DATA;
+  }
+}
+
+function describe(message) {
+  if (!message) return 'unparseable';
+  const p = message.packet;
+  const base = `${message.kind}${p.ack ? ' (ack)' : ''}`;
+  switch (message.kind) {
+    case 'state': return `${base} id=${message.state.currentId} status=${message.state.playState}`;
+    case 'alarm': return `${base} ${message.severity}: ${message.text}`;
+    case 'uploadMissingPages': return `${base} ${message.pages.length ? message.pages.join(',') : '(empty)'}`;
+    case 'uploadStarted': case 'uploadComplete': case 'uploadFailed':
+    case 'deleteComplete': case 'noStorage': return `${base} id=${message.patternId}`;
+    case 'other': return `other cmd=0x${P.hex2(p.command)}${p.action === null ? '' : `/${p.action}`}`;
+    default: return base;
+  }
+}
+
+return { ACK_BIT, parsePacket, checksumOk, ALARM_CODE_NAMES, ALARM_LEVELS, classify, currentTime, confirmConnection, CONFIRM_DATA, replyFor, describe };
 })();
 
 /* ===== src/convert.js ===== */
@@ -1383,6 +1647,19 @@ const ANGLE_QUANTUM_DEG = 0.006;
 // lap. MAX_DECODED_DEG is kept for the error metric and old callers.
 const MAX_DECODED_DEG = (0xffff * 6) / 1000;   // 393.21
 const THETA_UNITS_PER_TURN = 60000;
+const MILLI_PER_TURN = 360000;
+
+// Degrees -> the u16 the table reads. Integer division, as DriftedKit does it.
+function thetaToWire(deg) {
+  let milli = Math.round(deg * 1000) % MILLI_PER_TURN;
+  if (milli < 0) milli += MILLI_PER_TURN;
+  return Math.floor(milli / 6);
+}
+
+// rho 0..1 -> the u16 the table reads: round to 100000ths, then halve.
+function rhoToWire(rho) {
+  return Math.floor(Math.round(Math.max(0, Math.min(1, rho)) * 100000) / 2);
+}
 const MAX_THETA_UNITS = THETA_UNITS_PER_TURN - 1;
 // Theta is sent modulo 360. The table only unwraps across the 314deg->46deg
 // boundary, so a step of 45deg or more sends the ball the long way round.
@@ -1592,13 +1869,18 @@ function densifyAngles(thetasDeg, radiusValues, maxStepDeg) {
 function visualSyncAngles(thetasDeg, radiusValues, rhoMaxOut, branchSwitchMaxRadius) {
   if (!thetasDeg.length) return { q: [], branchSwitches: 0, worstSwitchRadius: 0 };
 
+  // Not used any more: the wire value is integer-divided, never scaled.
   const qPerDeg = 1000 / 6;
   const normDenom = rhoMaxOut > 0 ? rhoMaxOut : 1;
 
-  const candidates = thetasDeg.map(theta => {
-    const q = Math.round(theta * qPerDeg) % THETA_UNITS_PER_TURN;
-    return [q < 0 ? q + THETA_UNITS_PER_TURN : q];
-  });
+  // The exact integer math the table's own app uses, from DriftedKit:
+  //   milli = round(deg * 1000) mod 360000, lifted non-negative
+  //   t     = milli / 6, integer division
+  // Truncating is what keeps the top of the range reachable: 359999 millidegrees
+  // becomes 59999. Rounding 359999/6 gives 60000, which is out of range, and
+  // reducing that modulo one turn sends a rim point to angle 0 instead -- a
+  // visible seam rather than the edge of the disc.
+  const candidates = thetasDeg.map(theta => [thetaToWire(theta)]);
 
   const costs = [new Array(candidates[0].length).fill(0)];
   const prevChoice = [new Array(candidates[0].length).fill(-1)];
@@ -1737,7 +2019,7 @@ function convertRows(inputRows, options = {}) {
 
 const formatDriftText = points => points.map(([a, r]) => `${a},${r}`).join('\n') + '\n';
 
-return { ANGLE_QUANTUM_DEG, MAX_DECODED_DEG, THETA_UNITS_PER_TURN, MAX_THETA_UNITS, MAX_WIRE_STEP_DEG, RHO_MAX_OUT, DEFAULTS, thetaToDegrees, unwrapDegrees, parseThetaRho, sniffFormat, resampleRows, densifyAngles, visualSyncAngles, convertRows, formatDriftText };
+return { ANGLE_QUANTUM_DEG, MAX_DECODED_DEG, THETA_UNITS_PER_TURN, MILLI_PER_TURN, thetaToWire, rhoToWire, MAX_THETA_UNITS, MAX_WIRE_STEP_DEG, RHO_MAX_OUT, DEFAULTS, thetaToDegrees, unwrapDegrees, parseThetaRho, sniffFormat, resampleRows, densifyAngles, visualSyncAngles, convertRows, formatDriftText };
 })();
 
 /* ===== src/sources.js ===== */
@@ -2563,6 +2845,7 @@ const BLE = (() => {
 //  2. The table pushes state and pattern lists on its own; there is no query
 //     command. Sending ACK/startup frames nudges the firmware into emitting them.
 
+
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // Resend the closing pages when the table reports an empty missing list.
@@ -2606,7 +2889,7 @@ class DriftTable extends EventTarget {
     this.txCounter = 0;
     this.lastRxAt = 0;
     this.state = null;
-    this.imageIds = new P.ImageIdStream();
+    this.patternListSeq = 0;   // bumped each time the table sends a pattern page
     this.patternIds = [];
     this.playlistNames = [];
     this.palette = null;
@@ -2704,14 +2987,26 @@ class DriftTable extends EventTarget {
     this.connected = true;
     this.emit('status', { phase: 'subscribed', name: this.device.name || 'table' });
 
+    // The table announces itself with 0x50/1 and dumps its patterns, playlists,
+    // palette and state once the connection is confirmed. The reply to that
+    // announcement is sent by the receive path, so wait for it rather than
+    // confirming unprompted -- each confirm restarts that whole dump.
     await sleep(200);
-    await this.send(P.STARTUP_PACKET, { label: 'startup' });
+    const announced = await this._waitFor(() => this.rxCounter > 0, 2500).catch(() => false);
+    if (!announced) {
+      this.trace('INIT', 'table said nothing; confirming the connection to start its init dump');
+      await this.send(P.STARTUP_PACKET, { label: 'startup' });
+    }
 
     // Wait for the firmware's init-complete frame, but do not block forever.
-    const gotInit = await this._waitFor(() => this.initComplete, 12000);
+    const gotInit = await this._waitFor(() => this.initComplete, 12000).catch(() => false);
     this.trace('INIT', gotInit ? 'init complete' : 'init wait timed out, continuing');
+    if (!gotInit && !this.initComplete) {
+      // One retry, deliberately: some tables miss the first confirm.
+      await this.send(P.STARTUP_PACKET, { label: 'startup retry' });
+      await this._waitFor(() => this.initComplete, 6000).catch(() => {});
+    }
 
-    this.startNudging();
     this.emit('status', { phase: 'ready', name: this.device.name || 'table', initComplete: this.initComplete });
     return { name: this.device.name || 'table', initComplete: this.initComplete };
   }
@@ -2903,117 +3198,119 @@ class DriftTable extends EventTarget {
     for (const frame of this.reader.push(bytes)) this._handleFrame(frame);
   }
 
+  // Port of DriftedKit's DriftTable.handle(_:). The shape matters: classify the
+  // frame, update state from it, wake anything waiting, then reply at once with
+  // the reply that message asks for. The previous version branched on the raw
+  // command byte (so 0x34 and 0xB4 were different commands) and answered
+  // everything with one acknowledgement on a 1.2s timer, which the reference
+  // client's own notes describe as making the table resend four times and
+  // restart the handshake.
   _handleFrame(frame) {
     this.rxCounter++;
     if (this._probeFrames) this._probeFrames.push(P.toHex(frame));
     this.lastRxAt = Date.now();
-    const cmd = P.getCommand(frame);
 
-    // Keep the newest frame of each status kind so a probe can diff them. The
-    // decoded fields turned out to be static on this firmware, so byte-level
-    // comparison of the whole frame is the only trustworthy signal.
-    if ([0x30, 0x31, 0x32, 0x33, 0x35, 0x36, 0x37].includes(cmd) && frame.length >= 5) {
-      this._lastStatus.set(`${P.hex2(cmd)}${P.hex2(frame[3])}`, P.toHex(frame));
+    const msg = M.classify(frame);
+    if (!msg) return;
+    const cmd = msg.packet.command;
+
+    // Keep the newest frame of each status kind so a probe can diff whole
+    // frames; decoded fields alone proved too easy to misread.
+    if (cmd >= 0x30 && cmd <= 0x37 && frame.length >= 5) {
+      this._lastStatus.set(`${P.hex2(cmd)}${P.hex2(msg.packet.action ?? 0)}`, P.toHex(frame));
     }
 
-    const uploadRelevant = cmd === P.CMD.UPLOAD || cmd === 0x34 || cmd === 0xb4 || cmd === 0xb0;
-    if ((this.verbose || uploadRelevant) && cmd !== P.CMD.HEARTBEAT) {
-      this.trace('RX', `${P.commandName(frame)} ${P.toHex(frame)}`);
-    }
+    const noisy = msg.kind === 'confirm' || msg.kind === 'waitingForConnection';
+    if (this.verbose || !noisy) this.trace('RX', `${M.describe(msg)}  ${P.toHex(frame)}`);
 
-    if (cmd === P.CMD.HEARTBEAT) {
-      this.send(P.heartbeatReply()).catch(() => {});
-      return;
-    }
+    switch (msg.kind) {
+      case 'waitingForConnection':
+        this.trace('RX', 'table is waiting for connection confirm');
+        break;
 
-    // Auto-ACK, rate limited. State frames ask for an ACK and an ACK can prompt
-    // another state frame, so an unthrottled responder can feed back on itself.
-    if (P.requiresAck(frame) && !this._uploadActive) {
-      const now = Date.now();
-      if (now - this._lastAutoAck >= 1200) {
-        this._lastAutoAck = now;
-        this.send(P.ACK_PACKET).catch(() => {});
+      case 'initComplete':
+        if (!this.initComplete) { this.initComplete = true; this.trace('RX', 'init complete - ready'); }
+        this.emit('ready', {});
+        break;
+
+      case 'storedPatternsBegin':
+        this.patternIds = [];
+        break;
+
+      case 'storedPatterns': {
+        this.patternListSeq++;
+        const merged = new Set([...(this.patternIds || []), ...msg.ids]);
+        this.patternIds = [...merged].sort((a, b) => a - b);
+        this.trace('RX', `stored patterns page ${msg.page}: ${msg.ids.join(',') || '(none)'}`);
+        this.emit('patterns', { ids: this.patternIds });
+        break;
       }
-    }
 
-    if (cmd === P.CMD.INIT_COMPLETE) {
-      if (!this.initComplete) { this.initComplete = true; this.trace('RX', 'init complete'); }
-      return;
-    }
+      case 'playlistsBegin':
+        this.playlists = [];
+        break;
 
-    // 0x37 is the alarm channel, not a pattern-id stream. Fatal codes latch
-    // until the table is power-cycled and repeat about once a second, so only
-    // report codes we have not already seen.
-    if (cmd === 0x37 || cmd === 0xb7) {
-      const alarm = P.decodeAlarm(cmd === 0x37 ? frame : new Uint8Array([...frame.subarray(0, 2), 0x37, ...frame.subarray(3)]));
-      if (alarm && alarm.codes.length) {
-        const fresh = alarm.codes.filter(c => !this.alarmCodes.has(c));
-        for (const c of alarm.codes) this.alarmCodes.add(c);
+      case 'playlists':
+        // Full playlists, ids included, so a stale entry pointing at a slot
+        // with no file can actually be found rather than guessed at.
+        for (const l of msg.lists) {
+          const i = (this.playlists || []).findIndex(x => x.name === l.name);
+          if (i >= 0) this.playlists[i] = l; else (this.playlists = this.playlists || []).push(l);
+        }
+        this.playlistNames = (this.playlists || []).map(l => l.name);
+        this.trace('RX', `playlists: ${(this.playlists || []).map(l => `${l.name}[${l.ids.join(',')}]`).join(' ')}`);
+        this.emit('playlists', { names: this.playlistNames, playlists: this.playlists });
+        break;
+
+      case 'colorsBegin':
+        this.palette = [];
+        break;
+
+      case 'colors':
+        // Names can repeat: 0x14/15 writes "Temp" over whichever colour shows.
+        this.palette = [...(this.palette || []), ...msg.colors.map(c => ({ token: c.name, color: c.color }))];
+        this.emit('palette', { palette: this.palette });
+        break;
+
+      case 'state':
+        this.state = msg.state;
+        this.emit('state', msg.state);
+        break;
+
+      case 'alarm': {
+        const alarm = {
+          kind: msg.alarmKind, codes: msg.codes, fatal: msg.fatal,
+          severity: msg.severity, text: msg.text, at: Date.now(),
+        };
+        // Fatal alarms repeat about once a second, so only report a change.
+        const prev = this.lastAlarm;
+        const changed = !prev || prev.kind !== alarm.kind ||
+          prev.codes.join(',') !== alarm.codes.join(',') || alarm.at - prev.at > 30000;
         this.lastAlarm = alarm;
-        if (fresh.length) {
-          this.trace('ALARM', `${alarm.severity}: ${alarm.text}`);
+        if (changed) {
+          this.trace('RX', `table ${alarm.severity}: ${alarm.text}`);
           this.emit('alarm', alarm);
         }
+        break;
       }
-      return;
-    }
 
-    if (cmd === P.CMD.IMAGE_IDS) {
-      // During an upload, 0x34 belongs to the upload callback channel instead.
-      if (this.imageIds.ingest(frame)) {
-        this.patternIds = this.imageIds.snapshot.slice();
-        this.trace('RX', `pattern list: ${this.patternIds.length} ids [${this.patternIds.join(',')}]`);
-        this.emit('patterns', { ids: this.patternIds });
+      case 'uploadMissingPages':
+      case 'uploadStarted':
+      case 'uploadComplete':
+      case 'deleteComplete':
+      case 'uploadFailed':
+      case 'noStorage': {
+        const reply = msg.kind === 'uploadMissingPages'
+          ? { kind: 'missingPages', pages: msg.pages }
+          : { kind: msg.kind, patternId: msg.patternId };
+        this.uploadReplies.push({ ...reply, seq: ++this._replySeq, t: Date.now() });
+        if (this.uploadReplies.length > 200) this.uploadReplies.splice(0, 80);
+        this.emit('uploadReply', reply);
+        break;
       }
-      return;
-    }
 
-    if (cmd === P.CMD.CURRENT_STATE) {
-      const decoded = P.decodeCurrentState(frame);
-      if (decoded) {
-        this.state = decoded;
-        if (this.verbose) {
-          this.trace('STATE', `id=${decoded.currentId} ${decoded.runState} ` +
-            `progress=${decoded.progress} playlist=${decoded.isPlaylist} name="${decoded.name}"`);
-        }
-        this.emit('state', decoded);
-      } else {
-        // Field offsets hang off an "A_11"/"B_11" firmware marker; a frame that
-        // will not decode usually means this firmware lays them out differently.
-        this.stateDecodeFailures = (this.stateDecodeFailures || 0) + 1;
-        if (this.stateDecodeFailures <= 3) {
-          this.trace('STATE', `undecodable 0x35 (${frame.length}B) ${P.toHex(frame)}`);
-        }
-      }
-      return;
-    }
-
-    if (cmd === P.CMD.COLORS) {
-      const palette = P.decodePalette(frame);
-      if (palette) {
-        this.palette = palette;
-        this.trace('RX', `palette: ${palette.map(c => c.token).join(',')}`);
-        this.emit('palette', { palette });
-      }
-      return;
-    }
-
-    if (cmd === P.CMD.PLAYLISTS) {
-      const names = P.decodePlaylistNames(frame);
-      if (names.length) {
-        this.playlistNames = names;
-        this.emit('playlists', { names });
-      }
-      return;
-    }
-
-    const reply = P.decodeUploadReply(frame);
-    if (reply) {
-      this.uploadReplies.push({ ...reply, seq: ++this._replySeq, t: Date.now() });
-      if (this.uploadReplies.length > 200) this.uploadReplies.splice(0, 80);
-      this.trace('RX', `upload reply: ${reply.kind}` +
-        (reply.kind === 'missingPages' ? ` [${reply.pages.join(',') || 'empty'}]` : ` id=${reply.patternId}`));
-      this.emit('uploadReply', reply);
+      default:
+        break;
     }
 
     const status = P.decodeUploadStatus(frame);
@@ -3022,6 +3319,12 @@ class DriftTable extends EventTarget {
       if (this.uploadStatusEvents.length > 400) this.uploadStatusEvents.splice(0, 150);
       this.emit('uploadStatus', status);
     }
+
+    // Reply immediately, and only with what this message asks for. No timer,
+    // and no suppression during upload: going quiet is what restarts the
+    // handshake, and 2s without a host frame resets the BLE session.
+    const reply = M.replyFor(msg);
+    if (reply) this.send(reply).catch(() => {});
   }
 
   async _waitFor(predicate, timeoutMs, pollMs = 50) {
@@ -3054,42 +3357,45 @@ class DriftTable extends EventTarget {
     return observedRx;
   }
 
-  // -------------------------------------------------------------- nudging
+  // ------------------------------------------------------- re-reading state
 
-  startNudging(intervalMs = 2600) {
-    this.stopNudging();
-    this._nudgeTimer = setInterval(() => {
-      if (!this.connected || this._uploadActive) return;
-      this.send(P.ACK_PACKET).catch(() => {});
-    }, intervalMs);
+  // There is no "list patterns" command. The table dumps its patterns,
+  // playlists, palette and state by itself after the connection is confirmed,
+  // and finishes with init-complete. So the only way to ask again is to confirm
+  // the connection again, which restarts that whole dump.
+  //
+  // The previous version sent that confirm on a 2.6 s timer and several times
+  // per refresh, which meant the handshake was being restarted continuously
+  // underneath everything else. Nothing here sends it unprompted now, and a
+  // re-request waits for the data the table is already sending before asking.
+  startNudging() { /* intentionally nothing: the table pushes on its own */ }
+  stopNudging() { if (this._nudgeTimer) { clearInterval(this._nudgeTimer); this._nudgeTimer = null; } }
+
+  // Ask the table to dump its init data again. Deliberate, and at most once per
+  // call, because it restarts the handshake.
+  async _requestInitDump(label) {
+    this.initComplete = false;
+    await this.sendControl(P.STARTUP_PACKET, { retries: 1, label });
   }
 
-  stopNudging() {
-    if (this._nudgeTimer) { clearInterval(this._nudgeTimer); this._nudgeTimer = null; }
-  }
-
-  // Poll the firmware until it emits a fresh pattern list.
-  async refreshPatterns({ attempts = 3, waitSeconds = 3 } = {}) {
-    const startCounter = this.imageIds.counter;
-    for (let a = 1; a <= attempts; a++) {
-      await this.sendControl(P.STARTUP_PACKET, { retries: 1, label: 'enum nudge' });
-      for (let p = 0; p < 5; p++) {
-        await sleep(200);
-        await this.send(P.ACK_PACKET).catch(() => {});
-      }
-      await sleep((waitSeconds * 1000) / attempts);
-      if (this.imageIds.counter > startCounter) return this.patternIds.slice();
+  async refreshPatterns({ waitSeconds = 4 } = {}) {
+    const before = this.patternListSeq;
+    // Give whatever is already in flight a moment to land first.
+    if (await this._waitFor(() => this.patternListSeq > before, 800).catch(() => false)) {
+      return this.patternIds.slice();
     }
+    await this._requestInitDump('re-read patterns');
+    await this._waitFor(() => this.patternListSeq > before, waitSeconds * 1000).catch(() => {});
     return this.patternIds.slice();
   }
 
-  // Nudge the table into re-sending its playlist list (0x30).
-  async refreshPlaylists({ waitSeconds = 2 } = {}) {
+  async refreshPlaylists({ waitSeconds = 4 } = {}) {
     const before = (this.playlistNames || []).join('|');
-    await this.sendControl(P.STARTUP_PACKET, { retries: 1, label: 'playlist nudge' });
-    await this._waitFor(() => (this.playlistNames || []).join('|') !== before,
-      waitSeconds * 1000);
-    return (this.playlistNames || []).slice();
+    const changed = () => (this.playlistNames || []).join('|') !== before;
+    if (await this._waitFor(changed, 800).catch(() => false)) return (this.playlists || []).slice();
+    await this._requestInitDump('re-read playlists');
+    await this._waitFor(changed, waitSeconds * 1000).catch(() => {});
+    return (this.playlists || []).slice();
   }
 
   async refreshState({ waitSeconds = 2 } = {}) {
@@ -3574,142 +3880,168 @@ class DriftTable extends EventTarget {
 
   // -------------------------------------------------------------- upload
 
-  // Upload, following the handshake the firmware actually implements:
-  //   Start -> wait for 0x34/2 -> pages -> End -> 0x34/3, or 0x34/1 listing
-  //   pages to resend. Only 0x34/3 means the pattern is stored. An empty
-  //   0x34/1 means the closing pages were lost and the table will delete the
-  //   file in five seconds unless the tail is resent.
+  // Port of DriftedKit's DriftTable.upload. The sequence and every timing in it
+  // come from that implementation, including the ones whose reasons are not
+  // obvious: pages 100 ms apart (at 1 ms the table drops its session after End
+  // and restarts the handshake), a pause before End, a 15 s wait for the
+  // completion reply, and a growing tail when the table reports an empty
+  // missing-page list.
   async upload(patternId, points, { onProgress = null, signal = null } = {}) {
     if (!this.connected) throw new Error('not connected');
-    if (!points.length) throw new Error('pattern has no points');
+    if (!points || !points.length) throw new Error('pattern is empty');
 
-    // Start is rejected for the id that is currently drawing, and a failed play
-    // leaves an id marked drawing, so it stays blocked until something else plays.
-    if (this.state && this.state.currentId === patternId && this.state.playState === 1) {
-      throw new Error(`Slot ${patternId} is playing right now and the table refuses ` +
-        `uploads into it. Start another pattern first, or upload to a different slot.`);
+    if (!this.initComplete) {
+      const ready = await this._waitFor(() => this.initComplete, 60000).catch(() => false);
+      if (!ready) this.trace('UPLOAD', 'table never reported init complete; trying anyway');
     }
 
-    const variant = P.UPLOAD_DATA_VARIANTS.find(v => v.id === this.uploadDataVariant)
-      || P.UPLOAD_DATA_VARIANTS[0];
-    const { frames, packetCount } = P.buildUploadSequence(patternId, points, variant);
-    const pages = frames.slice(1, frames.length - 1);
-    const beginFrame = frames[0];
-    const endFrame = frames[frames.length - 1];
-    const cadence = Math.max(TIMING.pageDelay * 1000, 60);
+    // A Start for the slot that is drawing is refused, and a failed play leaves
+    // an id marked drawing, so it stays blocked until something else plays.
+    if (this.state && this.state.currentId === patternId && this.state.playState === 1) {
+      throw new Error(`Slot ${patternId} is drawing right now and the table refuses uploads into it. ` +
+        'Play something else first, or upload into another slot.');
+    }
+
+    // Points arrive in millidegrees and 100000ths of the radius; the wire wants
+    // theta/6 and rho/2. Skipping this step sent 0xFFFF for every coordinate,
+    // because clamping a millidegree value into a u16 saturates it.
+    const wire = P.normalizePointsForU16(points);
+    const pages = P.chunkPoints(wire, P.UPLOAD_CHUNK_POINTS);
+    this.trace('UPLOAD', `pattern ${patternId}: ${points.length} points, ${pages.length} pages`);
+
+    const abort = () => { if (signal && signal.aborted) throw new Error('upload cancelled'); };
+    const startedAt = Date.now();
+    let sent = 0;
+    const report = phase => {
+      if (!onProgress) return;
+      const elapsed = (Date.now() - startedAt) / 1000;
+      const pct = phase === 'done' ? 1 : Math.min(0.99, sent / pages.length);
+      const rate = sent > 0 && elapsed > 0 ? sent / elapsed : 0;
+      onProgress({
+        phase, pct, done: sent, total: pages.length, elapsed,
+        eta: rate > 0 ? (pages.length - sent) / rate : null,
+      });
+    };
+    const startSeq = this._replySeq;
+    let stage = 'at Start';
+    let longestGap = 0;
+
+    // Scan replies since the upload began for a refusal, so a doomed upload
+    // stops at the next page rather than running to the end.
+    const checkFailure = () => {
+      for (const r of this.uploadReplies) {
+        if (r.seq <= startSeq) continue;
+        if (r.kind === 'uploadFailed' && r.patternId === patternId) {
+          throw new Error(`The table refused pattern ${patternId} ${stage}.`);
+        }
+        if (r.kind === 'noStorage' && r.patternId === patternId) {
+          throw new Error('The table reports it has no storage space left.');
+        }
+      }
+    };
+
+    const waitReply = (afterSeq, match, ms) => this._waitFor(
+      () => this.uploadReplies.find(r => r.seq > afterSeq && match(r)) || false, ms)
+      .then(() => this.uploadReplies.find(r => r.seq > afterSeq && match(r)))
+      .catch(() => null);
+
+    // The table sometimes ignores a Start sent soon after another upload, so
+    // Start is resent a few times before giving up.
+    report('begin');
+    let started = null;
+    for (let attempt = 1; attempt <= 3 && !started; attempt++) {
+      abort();
+      const mark = this._replySeq;
+      await this.sendControl(P.uploadBegin(patternId, pages.length),
+        { retries: 1, label: attempt === 1 ? 'upload start' : `upload start retry ${attempt - 1}` });
+      started = await waitReply(mark,
+        r => r.kind === 'uploadStarted' && r.patternId === patternId, 4000);
+      checkFailure();
+      if (!started && attempt < 3) {
+        this.trace('UPLOAD', `no start reply for ${patternId}, resending Start (attempt ${attempt + 1})`);
+      }
+    }
+    if (!started) {
+      throw new Error('The table never acknowledged the upload. ' +
+        'If it is showing a fault, unplug it and plug it back in, then try again.');
+    }
+    this.trace('UPLOAD', `table acknowledged the start for pattern ${patternId}`);
 
     this._uploadActive = true;
-    this.stopNudging();
-    await this._acquireWakeLock();
-    const baseline = new Set(this.patternIds);
-    const t0 = Date.now();
-
-    const report = (phase, done, extra = {}) => {
-      const pct = packetCount ? done / packetCount : 0;
-      const elapsed = (Date.now() - t0) / 1000;
-      const eta = pct > 0.02 ? (elapsed / pct) * (1 - pct) : null;
-      onProgress?.({ phase, done, total: packetCount, pct, elapsed, eta, ...extra });
-      this.emit('uploadProgress', { phase, done, total: packetCount, pct, elapsed, eta, ...extra });
-    };
-
-    // Wait for an upload reply newer than `mark`.
-    const waitReply = async (mark, match, timeoutMs) => {
-      const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline) {
-        const hit = this.uploadReplies.find(r => r.seq > mark && match(r));
-        if (hit) return hit;
-        const bad = this.uploadReplies.find(r => r.seq > mark &&
-          (r.kind === 'failed' || r.kind === 'noStorage') && r.patternId === patternId);
-        if (bad) throw new Error(bad.kind === 'noStorage'
-          ? `The table reports not enough storage for slot ${patternId}.`
-          : `The table rejected the upload into slot ${patternId}.`);
-        await this.send(P.ACK_PACKET).catch(() => {});
-        await sleep(150);
-      }
-      return null;
-    };
-
     try {
-      this.trace('UPLOAD', `begin id=${patternId} points=${points.length} pages=${packetCount} ` +
-        `chunk=${this.writeChunkSize || 'whole frame'} cadence=${Math.round(cadence)}ms`);
-      report('begin', 0);
-
-      // The table ignores Start while a previous upload is still open, so try
-      // a few times and wait for its acknowledgement before sending any page.
-      let started = null;
-      for (let attempt = 1; attempt <= 3 && !started; attempt++) {
-        const mark = this._replySeq;
-        await this.sendControl(beginFrame, { retries: 1, label: `upload start ${attempt}` });
-        started = await waitReply(mark, r => r.kind === 'started' && r.patternId === patternId, 4000);
-        if (!started) this.trace('UPLOAD', `no 0x34/2 for ${patternId}, resending Start`);
-      }
-      if (!started) {
-        throw new Error('The table never acknowledged the upload start (no 0x34/2). ' +
-          'A previous upload may still be open; wait a few seconds and retry.');
-      }
-      this.trace('UPLOAD', 'table acknowledged the start; sending pages');
-
+      stage = 'after Start, before the first page';
       let pending = pages.map((_, i) => i);
-      let lastKeepalive = Date.now();
-      let result = null;
+      let delay = TIMING.pageDelay * 1000;
+      let lastSend = Date.now();
 
-      for (let attempt = 1; attempt <= 6 && !result; attempt++) {
-        let done = 0;
+      for (let attempt = 1; attempt <= 6; attempt++) {
         for (const i of pending) {
-          if (signal?.aborted) throw new Error('upload cancelled');
-          const began = performance.now();
-          await this.send(pages[i]);
-          if (Date.now() - lastKeepalive >= TIMING.uploadKeepaliveSeconds * 1000) {
-            await this.send(P.ACK_PACKET);
-            lastKeepalive = Date.now();
-          }
-          const left = cadence - (performance.now() - began);
-          if (left > 0) await sleep(left);
-          done++;
-          if ((done & 7) === 0 || done === pending.length) {
-            report(attempt === 1 ? 'data' : 'resend', packetCount - pending.length + done, { attempt });
-          }
+          abort();
+          checkFailure();
+          const gap = Date.now() - lastSend;
+          longestGap = Math.max(longestGap, gap);
+          if (gap > 2000) this.trace('UPLOAD', `slow upload: ${(gap / 1000).toFixed(1)}s before page ${i + 1}`);
+          await this.send(P.buildUploadDataPacket(i + 1, pages[i]));
+          lastSend = Date.now();
+          sent++;
+          stage = `after page ${i + 1} of ${pages.length} ` +
+            `(longest gap between pages ${(longestGap / 1000).toFixed(1)}s)`;
+          report('data');
+          if (delay > 0) await sleep(delay);
         }
 
-        await sleep(150);
-        report('finalise', packetCount, { attempt });
-        const mark = this._replySeq;
-        await this.sendControl(endFrame, { retries: 1, label: `upload end (attempt ${attempt})` });
+        await sleep(100);
+        abort();
+        report('finalise');
+        const endMark = this._replySeq;
+        await this.sendControl(P.uploadEnd(patternId, pages.length), { retries: 1, label: 'upload end' });
+        stage = `after End (longest gap between pages ${(longestGap / 1000).toFixed(1)}s)`;
 
-        const reply = await waitReply(mark,
-          r => (r.kind === 'complete' && r.patternId === patternId) || r.kind === 'missingPages', 15000);
+        // Only 0x34/3 means stored. An empty 0x34/1 looks like success but means
+        // the closing pages were lost; the table deletes the file five seconds
+        // later. Treating that as success left unplayable "stored" ids.
+        const result = await waitReply(endMark,
+          r => (r.kind === 'uploadComplete' && r.patternId === patternId) ||
+               r.kind === 'missingPages' ||
+               ((r.kind === 'uploadFailed' || r.kind === 'noStorage') && r.patternId === patternId),
+          15000);
+        checkFailure();
 
-        if (!reply) { this.trace('UPLOAD', 'no reply to End; retrying the tail'); pending = tailPages(pages.length); continue; }
-        if (reply.kind === 'complete') { result = 'complete'; break; }
+        if (result && result.kind === 'uploadComplete') {
+          if (!this.patternIds.includes(patternId)) {
+            this.patternIds = [...this.patternIds, patternId].sort((a, b) => a - b);
+            this.emit('patterns', { ids: this.patternIds });
+          }
+          report('done');
+          this.trace('UPLOAD', `pattern ${patternId} stored on table`);
+          // Only 0x34/3 gets here, so "verified" means the table said stored,
+          // not merely that the frames went out.
+          return {
+            verified: true,
+            patternId,
+            packetCount: pages.length,
+            pagesSent: sent,
+            seconds: (Date.now() - startedAt) / 1000,
+            longestGapSeconds: longestGap / 1000,
+          };
+        }
 
-        if (reply.empty) {
-          // Looks like success, actually means the closing pages never landed.
-          this.trace('UPLOAD', 'empty missing-page list: resending the tail');
-          pending = tailPages(pages.length);
+        if (!result) {
+          throw new Error(`The table went quiet ${stage}. ` +
+            'That usually means the connection dropped mid-upload.');
+        }
+
+        if (!result.pages.length) {
+          const tail = Math.min(pages.length, 3 * attempt);
+          this.trace('UPLOAD', `table lost the closing page(s); resending the tail, last ${tail} (attempt ${attempt})`);
+          pending = pages.map((_, i) => i).slice(-tail);
         } else {
-          pending = reply.pages.map(p => p - 1).filter(i => i >= 0 && i < pages.length);
-          this.trace('UPLOAD', `table wants ${pending.length} page(s) again: [${reply.pages.join(',')}]`);
-          if (!pending.length) pending = tailPages(pages.length);
+          this.trace('UPLOAD', `table wants ${result.pages.length} page(s) again, resending (attempt ${attempt})`);
+          pending = result.pages.map(n => n - 1).filter(i => i >= 0 && i < pages.length);
         }
+        delay = 200;
       }
-
-      report('verify', packetCount);
-      await this.refreshPatterns({ attempts: 2, waitSeconds: 3 });
-      const present = this.patternIds.includes(patternId);
-      const out = {
-        patternId, packetCount, points: points.length,
-        seconds: (Date.now() - t0) / 1000,
-        commitMarker: result === 'complete',
-        present, appeared: present && !baseline.has(patternId),
-        verified: result === 'complete',
-      };
-      this.trace('UPLOAD', `done id=${patternId} stored=${out.verified} present=${present} in ${out.seconds.toFixed(1)}s`);
-      report('done', packetCount, { result: out });
-      if (!out.verified) {
-        throw new Error('The table never confirmed the pattern was stored (no 0x34/3). ' +
-          'It deletes an unfinished upload after a few seconds.');
-      }
-      return out;
+      throw new Error('Pages were still missing after six attempts.');
     } finally {
       this._uploadActive = false;
       this._releaseWakeLock();
@@ -3729,7 +4061,7 @@ const { DriftTable, TIMING } = BLE;
 
 
 
-const BUILD = '20261207-0016';
+const BUILD = '20261207-0017';
 const $ = sel => document.querySelector(sel);
 const $$ = sel => Array.from(document.querySelectorAll(sel));
 const fmt = n => n.toLocaleString();

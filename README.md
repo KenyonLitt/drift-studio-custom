@@ -69,15 +69,26 @@ saved and reused.
 
 ## How it works
 
+### Ported from the reference client, not guessed
+The session layer, command set, frame parser, upload sequence and wire
+conversion here are ports of `DriftedKit` from
+[joshlannin/drifted](https://github.com/joshlannin/drifted), a client known to
+drive this firmware. `verify/driftedparity.mjs` asserts this client against that
+project's own golden byte vectors, copied from its check suite. Where the two
+disagree, this client is what is wrong.
+
+Earlier versions of this app reimplemented the protocol from a Python client and
+from notes, and the differences were not cosmetic. Four of them stopped the table
+working at all:
+
+| What this client used to do | What the table needs |
+|---|---|
+| Answer every message with one acknowledgement, on a 1.2 s timer, and send none at all during an upload | Reply to each message at once, with the reply **that message** asks for. Going quiet makes the table resend four times and restart the handshake. |
+| Ignore the table's time request (`0x32/2`) | Answer it with `0x12/2`. Acknowledging it instead leaves the table asking forever. |
+| Re-send the connection confirm every 2.6 s, and several times per refresh, to "nudge" state out of the table | Send it once. There is no query command: that confirm is what makes the table dump its patterns, playlists, palette and state, so re-sending it restarts the whole handshake underneath whatever else is happening. |
+| Branch on the raw command byte, so `0x34` and `0xB4` looked like different commands, and reject any frame whose checksum was computed with the ack bit cleared | Strip the ack bit and keep it as a flag; accept the checksum either way, as the HoMedics app does. |
+
 ### Transport
-Plain BLE GATT. Write to `0000FFE9-…`, subscribe to `0000FFE4-…` — generic HM-10-style serial
-UUIDs. Frames are `7B | total_length | command | payload… | checksum`, where the checksum is
-the low byte of the sum of every preceding byte.
-
-On connect: subscribe, send `7B06500201D4`, wait for a `0x4F` init frame, then answer `0x50`
-heartbeats and auto-ACK state frames. There is no query command — the table pushes state on its
-own, and sending ACK frames nudges the firmware into emitting pattern lists and state.
-
 ### The angle lane
 Each point on the wire is two u16: theta as `millidegrees / 6`, and radius as `rho x 50000`.
 The theta field is a u16, but the firmware only accepts **0..59999** — exactly one turn at a
@@ -176,6 +187,7 @@ verify/                    test suite (see below)
 ## Tests
 
 ```bash
+node verify/driftedparity.mjs # golden byte vectors copied from the reference client
 node verify/compare.mjs      # frame encoders vs the Python client + captured packets
 node verify/realframes.mjs   # decoders against frames captured from a real ST-400
 node verify/convcheck.mjs    # conversion: parity with Python, plus the firmware's invariants
