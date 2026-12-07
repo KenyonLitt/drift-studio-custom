@@ -542,34 +542,19 @@ nav button.on{color:var(--sand)}
       </div>
 
       <div class="card">
-        <h2>Command sweep</h2>
-        <div class="note">Your firmware ignores some commands the reference client sends. These
-        try each plausible encoding in turn and keep whichever one the table visibly obeys.
-        Only command ids this protocol already uses are tried &mdash; blindly sweeping unknown
-        command bytes could hit something destructive in firmware.</div>
-        <div class="gap"></div>
-        <div class="row" style="gap:8px">
-          <button class="btn grow" id="btnSweepBright">Brightness</button>
-          <button class="btn grow" id="btnSweepColour">Colour</button>
-        </div>
-        <div class="gap"></div>
-        <label class="fld"><span>Free slot for the upload sweep</span>
-          <input type="number" id="sweepSlot" min="1" max="65535" value="50000"></label>
-        <button class="btn full" id="btnSweepUpload">Upload encoding</button>
-        <div class="gap"></div>
-        <div class="note warn">Exploratory: walks the unused subtypes of the <code>0x14</code>
-        control family &mdash; the one family your table demonstrably obeys &mdash; and reports
-        what each one disturbs. It will move the table and may change settings. It stays inside
-        that one family; it does not sweep arbitrary command bytes.</div>
-        <div class="toggle">
-          <div><b>I understand, enable it</b><div class="tiny">Required before the scan runs</div></div>
-          <button class="sw" id="swProbeOk"></button>
-        </div>
-        <button class="btn full" id="btnProbeSubtypes">Scan 0x14 subtypes</button>
-        <div id="sweepOut" class="log mono hidden" style="margin-top:12px;max-height:300px"></div>
-        <button class="btn ghost full hidden" id="btnCopySweep" style="margin-top:8px">Copy result</button>
+        <h2>Command encodings</h2>
+        <div class="note">These used to be guessed by trying each plausible encoding and
+        keeping whichever one the table seemed to obey. They are now taken from the published
+        protocol vectors of two clients that drive this firmware, and checked byte for byte
+        every time <b>Run every test</b> runs.
+        <br><br>The guessing is gone on purpose. One of the encodings it used to try for
+        brightness was <code>0x14/12</code>, which resets the table’s controller; once it had
+        been picked and saved, every brightness change reset the table. Three frames can now
+        never be sent at all, whatever asks for them: that one, the power flag, and firmware
+        update.</div>
         <div class="row between tiny" style="margin-top:12px">
-          <span class="muted">Adopted encodings</span><span class="mono" id="adopted">defaults</span>
+          <span class="muted">Frames refused this session</span>
+          <span class="mono" id="blockedCount">0</span>
         </div>
       </div>
 
@@ -1307,58 +1292,40 @@ function decodePlaylistNames(frame) {
 // is already known to use. Sweeping arbitrary command bytes risks hitting
 // something destructive in firmware, so it is not done.
 
-const BRIGHTNESS_VARIANTS = [
-  { id: 'live-0x14-07',   note: 'live lamp level: 0x14/7, one 0-100 byte',
-    build: v => wrapCommand(0x14, '07' + hex2(v)) },
-  { id: 'ref-0x11-last',  note: 'older client: 0x11/4 light mode, value last',
-    build: v => wrapCommand(0x11, '04000F0000' + hex2(v)) },
-  { id: 'mirror-0x11',    note: 'mirrors the table report: 0x11, value at index 2',
-    build: v => wrapCommand(0x11, '0400' + hex2(v) + '000046') },
-  { id: 'mirror-0x31',    note: 'mirrors the report, on 0x31',
-    build: v => wrapCommand(0x31, '0400' + hex2(v) + '000046') },
-  { id: 'short-0x11',     note: '0x11 subtype 04, value only',
-    build: v => wrapCommand(0x11, '0400' + hex2(v)) },
-  { id: 'short-0x31',     note: '0x31 subtype 04, value only',
-    build: v => wrapCommand(0x31, '0400' + hex2(v)) },
-  { id: 'mirror-zero',    note: '0x11, value at index 2, trailing zero',
-    build: v => wrapCommand(0x11, '0400' + hex2(v) + '000000') },
-  { id: 'bare-0x11',      note: '0x11 subtype 04 then value',
-    build: v => wrapCommand(0x11, '04' + hex2(v)) },
-  { id: 'on-0x14',        note: '0x14 subtype 0C (same family as play/start)',
-    build: v => wrapCommand(0x14, '0C' + hex2(v)) },
-  { id: 'on-0x14-0e',     note: '0x14 subtype 0E',
-    build: v => wrapCommand(0x14, '0E' + hex2(v)) },
+// Frames that must never be transmitted, whatever asks for them. Checked in
+// the transport, because a call-site guard is only as good as the call sites:
+// an earlier version of this app put 0x14/12 in a list of brightness encodings
+// to try, a sweep "adopted" it, the choice was saved, and from then on every
+// brightness change reset the table's controller mid-motion.
+const NEVER_SEND = [
+  { command: 0x14, action: 0x0c, why: 'resets the table\'s controller' },
+  { command: 0x14, action: 0x10, why: 'the power flag: parks the ball and makes the table ignore later plays' },
+  { command: 0x15, action: null, why: 'firmware update' },
 ];
 
-const tokenHex = t => Array.from(t).map(c => hex2(c.charCodeAt(0))).join('');
+// Returns the reason this frame must not be sent, or null if it is fine.
+function forbiddenReason(frame) {
+  if (!frame || frame.length < 3) return null;
+  const command = frame[2] & 0x7f;
+  const action = frame.length > 3 ? frame[3] : null;
+  for (const rule of NEVER_SEND) {
+    if (rule.command !== command) continue;
+    if (rule.action === null || rule.action === action) {
+      const name = `0x${hex2(command)}${rule.action === null ? '' : `/${rule.action}`}`;
+      return `${name} ${rule.why}`;
+    }
+  }
+  return null;
+}
 
-const COLOR_VARIANTS = [
-  { id: 'select-0x14-0d', note: 'select palette colour by name: 0x14/13, NUL-terminated',
-    build: t => wrapCommand(0x14, '0D' + tokenHex(t) + '00') },
-  { id: 'preview-0x14-0f', note: 'preview a custom colour: 0x14/15, flag + rgb',
-    build: (t, i, rgb) => wrapCommand(0x14, '0F01' + (rgb || 'FF0000')) },
-  { id: 'no-nul',         note: '0x14 0D token, no terminator',
-    build: t => wrapCommand(0x14, '0D' + tokenHex(t)) },
-  { id: 'padded4',        note: '0x14 0D token padded to 4 chars',
-    build: t => wrapCommand(0x14, '0D' + tokenHex(t.padEnd(4, ' ')) + '00') },
-  { id: 'on-0x31',        note: '0x31 subtype 01, token',
-    build: t => wrapCommand(0x31, '01' + tokenHex(t) + '00') },
-  { id: 'on-0x11',        note: '0x11 subtype 0D, token',
-    build: t => wrapCommand(0x11, '0D' + tokenHex(t) + '00') },
-  { id: 'index-0x14',     note: '0x14 0D with a palette index instead of a name',
-    build: (t, i = 0) => wrapCommand(0x14, '0D' + hex2(i)) },
-];
+// The BRIGHTNESS_VARIANTS, COLOR_VARIANTS and UPLOAD_DATA_VARIANTS lists used
+// to live here: candidate encodings to try when the right one was unknown. The
+// right ones are published now (see verify/specvectors.mjs), and the lists were
+// actively harmful -- one brightness candidate was 0x14/12, the controller
+// reset, and once a sweep had picked it the choice was saved and every
+// brightness change reset the table. See NEVER_SEND above.
 
-// The command table names 0x52 and 0xD3 alongside 0x53 for upload data. Only
-// 0x53 was ever used; the others may be what this firmware expects.
-const UPLOAD_DATA_VARIANTS = [
-  { id: '0x53',        note: 'all data packets as 0x53 (reference)', first: 0x53, rest: 0x53 },
-  { id: '0xD3-first',  note: 'first packet 0xD3, remainder 0x53',    first: 0xd3, rest: 0x53 },
-  { id: '0x52',        note: 'all data packets as 0x52 (legacy)',    first: 0x52, rest: 0x52 },
-  { id: '0xD3-all',    note: 'all data packets as 0xD3',             first: 0xd3, rest: 0xd3 },
-];
-
-return { WRITE_UUID, NOTIFY_UUID, SERVICE_CANDIDATES, CMD, COMMAND_NAMES, hex2, hex4, fromHex, toHex, checksumHex, wrapCommand, encodeLE, STARTUP_PACKET, ACK_PACKET, TOGGLE_PLAY_PAUSE, NEXT_PATTERN, heartbeatReply, startPattern, setLoopMode, setSpeedRaw, SPEED_RAW_MIN, SPEED_RAW_MAX, speedPercentToRaw, speedRawToPercent, setSpeedPercent, setBrightness, setLightMode, resendColors, resendColorsAsk, setColorToken, setColorRgb, previousPattern, setRandomMode, setShufflePatterns, setPauseBetween, setPowerFlag, PLAYLIST_MAX_IDS, PLAYLIST_NAME_MAX, PLAYLIST_NAME_RECOMMENDED, PLAYLIST_NAME_ALLOWED, validatePlaylistName, isRecommendedPlaylistName, sanitizePlaylistName, createPlaylist, deletePlaylist, startPlaylist, uploadBegin, uploadEnd, deletePattern, UPLOAD_CHUNK_POINTS, normalizePointsForU16, buildUploadDataPacket, chunkPoints, buildUploadSequence, getCommand, commandName, requiresAck, verifyChecksum, FrameReader, ALARM_CODES, decodeAlarm, UPLOAD_REPLY, decodeUploadReply, decodeUploadStatus, RUNSTATE, decodeCurrentState, decodePalette, decodePlaylistNames, BRIGHTNESS_VARIANTS, COLOR_VARIANTS, UPLOAD_DATA_VARIANTS };
+return { WRITE_UUID, NOTIFY_UUID, SERVICE_CANDIDATES, CMD, COMMAND_NAMES, hex2, hex4, fromHex, toHex, checksumHex, wrapCommand, encodeLE, STARTUP_PACKET, ACK_PACKET, TOGGLE_PLAY_PAUSE, NEXT_PATTERN, heartbeatReply, startPattern, setLoopMode, setSpeedRaw, SPEED_RAW_MIN, SPEED_RAW_MAX, speedPercentToRaw, speedRawToPercent, setSpeedPercent, setBrightness, setLightMode, resendColors, resendColorsAsk, setColorToken, setColorRgb, previousPattern, setRandomMode, setShufflePatterns, setPauseBetween, setPowerFlag, PLAYLIST_MAX_IDS, PLAYLIST_NAME_MAX, PLAYLIST_NAME_RECOMMENDED, PLAYLIST_NAME_ALLOWED, validatePlaylistName, isRecommendedPlaylistName, sanitizePlaylistName, createPlaylist, deletePlaylist, startPlaylist, uploadBegin, uploadEnd, deletePattern, UPLOAD_CHUNK_POINTS, normalizePointsForU16, buildUploadDataPacket, chunkPoints, buildUploadSequence, getCommand, commandName, requiresAck, verifyChecksum, FrameReader, ALARM_CODES, decodeAlarm, UPLOAD_REPLY, decodeUploadReply, decodeUploadStatus, RUNSTATE, decodeCurrentState, decodePalette, decodePlaylistNames, NEVER_SEND, forbiddenReason };
 })();
 
 /* ===== src/messages.js ===== */
@@ -2933,6 +2900,8 @@ class DriftTable extends EventTarget {
     this.state = null;
     this.patternListSeq = 0;   // bumped each time the table sends a pattern page
     this.stateSeq = 0;         // bumped on every 0x35/1, so a command can await a fresh one
+    this.blockedSends = 0;     // frames the transmit guard refused
+    this.sentKinds = new Map();// command/action -> how many were sent
     this.patternIds = [];
     this.playlistNames = [];
     this.palette = null;
@@ -2958,9 +2927,6 @@ class DriftTable extends EventTarget {
     // motors are running, so playback is paused for the transfer by default.
     this.pauseDuringUpload = true;
     // Encoding chosen by a sweep, or null to use the reference client's.
-    this.brightnessVariant = null;
-    this.colorVariant = null;
-    this.uploadDataVariant = '0x53';
     this.inventory = [];
     this._chain = Promise.resolve();
     this._nudgeTimer = null;
@@ -3203,6 +3169,26 @@ class DriftTable extends EventTarget {
   async send(bytes, { withResponse = null, label = '' } = {}) {
     if (!this.writeChar) throw new Error('not connected');
     const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+
+    // Record what actually went out, by command and action, so a run can be
+    // audited afterwards: not "the builders look right" but "nothing
+    // unexpected reached the table".
+    if (buf.length >= 3) {
+      const cmd = buf[2] & 0x7f;
+      const action = buf.length > 4 ? buf[3] : null;
+      const k = `${cmd}/${action === null ? 'none' : action}`;
+      this.sentKinds.set(k, (this.sentKinds.get(k) || 0) + 1);
+    }
+
+    // Last line of defence. Nothing reaches the table without passing this,
+    // so a stored setting or a stray call cannot send a reset command.
+    const forbidden = P.forbiddenReason(buf);
+    if (forbidden) {
+      this.blockedSends = (this.blockedSends || 0) + 1;
+      this.trace('BLOCKED', `refused to send ${P.toHex(buf)}: ${forbidden}`);
+      throw new Error(`Refused to send ${forbidden}.`);
+    }
+
     const resp = withResponse === null ? this.writeWithResponse : withResponse;
     const limit = this.writeChunkSize;
 
@@ -3430,7 +3416,13 @@ class DriftTable extends EventTarget {
     await this.sendControl(P.STARTUP_PACKET, { retries: 1, label });
   }
 
-  async refreshPatterns({ waitSeconds = 4 } = {}) {
+  async refreshPatterns({ waitSeconds = 4, force = false } = {}) {
+    // Re-confirming the connection is the only way to ask again, and it
+    // restarts the table's whole init dump. If the dump has already finished
+    // and the list is in hand, there is nothing to ask for.
+    if (!force && this.initComplete && (this.patternIds || []).length) {
+      return this.patternIds.slice();
+    }
     const before = this.patternListSeq;
     // Give whatever is already in flight a moment to land first.
     if (await this._waitFor(() => this.patternListSeq > before, 800).catch(() => false)) {
@@ -3441,10 +3433,13 @@ class DriftTable extends EventTarget {
     return this.patternIds.slice();
   }
 
-  async refreshPlaylists({ waitSeconds = 4 } = {}) {
+  async refreshPlaylists({ waitSeconds = 4, force = false } = {}) {
     const before = (this.playlistNames || []).join('|');
     const changed = () => (this.playlistNames || []).join('|') !== before;
-    if (await this._waitFor(changed, 800).catch(() => false)) return (this.playlists || []).slice();
+    if (await this._waitFor(changed, 1500).catch(() => false)) return (this.playlists || []).slice();
+    if (!force && this.initComplete && (this.playlists || []).length) {
+      return (this.playlists || []).slice();
+    }
     await this._requestInitDump('re-read playlists');
     await this._waitFor(changed, waitSeconds * 1000).catch(() => {});
     return (this.playlists || []).slice();
@@ -3462,11 +3457,9 @@ class DriftTable extends EventTarget {
   async togglePlayPause() { await this.sendControl(P.TOGGLE_PLAY_PAUSE, { label: 'play/pause' }); }
   async next() { await this.sendControl(P.NEXT_PATTERN, { label: 'next' }); }
   async setSpeedPercent(pct) { await this.sendControl(P.setSpeedPercent(pct), { retries: 1, label: `speed ${pct}%` }); }
+  // Select a colour the table already holds, by name (0x14/13).
   async setColorToken(tok) {
-    const v = P.COLOR_VARIANTS.find(x => x.id === this.colorVariant);
-    const idx = (this.palette || []).findIndex(c => c.token === tok);
-    const frame = v ? v.build(tok, idx < 0 ? 0 : idx) : P.setColorToken(tok);
-    await this.sendControl(frame, { retries: 1, label: `color ${tok}${v ? ` [${v.id}]` : ''}` });
+    await this.sendControl(P.setColorToken(tok), { retries: 1, label: `colour ${tok}` });
   }
   // 0x14/15 on its own is only a preview: the table reverts to cycling colours
   // on disconnect. Making a colour stick takes the documented sequence --
@@ -3498,10 +3491,7 @@ class DriftTable extends EventTarget {
       throw new Error('A level of 0 switches the lamp off until a non-zero level is sent. ' +
         'Pass allowOff to do that deliberately.');
     }
-    const variant = P.BRIGHTNESS_VARIANTS.find(x => x.id === this.brightnessVariant);
-    const frame = variant ? variant.build(v) : P.setBrightness(v);
-    await this.sendControl(frame,
-      { retries: 1, label: `lamp level ${v}${variant ? ` [${variant.id}]` : ''}` });
+    await this.sendControl(P.setBrightness(v), { retries: 1, label: `lamp level ${v}` });
     await this.refreshState({ waitSeconds: 1.0 });
     return this.state ? this.state.brightness : null;
   }
@@ -3530,7 +3520,7 @@ class DriftTable extends EventTarget {
     const landed = await this._waitFor(
       () => (this.playlistNames || []).includes(name), 4000).catch(() => false);
     if (!landed) {
-      await this.refreshPlaylists?.({ waitSeconds: 2 }).catch(() => {});
+      await this.refreshPlaylists?.({ waitSeconds: 3, force: true }).catch(() => {});
       if (!(this.playlistNames || []).includes(name)) {
         throw new Error(`The table did not confirm playlist "${name}". ` +
           'Check the name is 18 characters or fewer of letters, digits, _ or -.');
@@ -3686,151 +3676,12 @@ class DriftTable extends EventTarget {
   // Try each candidate encoding and keep whichever one the table reacts to.
   // Judged by diffing the table's own status frames, because the decoded
   // colour and brightness fields are static on this firmware.
-  async _sweep(label, candidates, build, { onProgress = null, settleMs = 2600 } = {}) {
-    if (!this.connected) throw new Error('not connected');
-    const lines = [];
-    const say = t => { lines.push(t); onProgress?.(t, lines); };
+  // The encoding sweeps that used to live here are gone. They tried a list of
+  // plausible encodings and kept whichever one the table appeared to obey,
+  // which is how 0x14/12 -- the controller reset -- came to be saved as this
+  // app's brightness command. The encodings are settled by published vectors
+  // now, and verify/specvectors.mjs holds this client to them.
 
-    await this._settleAck(1500);
-    say(`${label} sweep. Watching every status frame the table sends for any change.`);
-    say('');
-
-    let winner = null;
-    for (const variant of candidates) {
-      const before = this.statusSnapshot();
-      let frame;
-      try { frame = build(variant); } catch (e) { say(`  ${variant.id}: cannot build (${e.message})`); continue; }
-      try {
-        await this.sendControl(frame, { retries: 1, label: `sweep ${variant.id}` });
-      } catch (e) { say(`  ${variant.id}: send failed (${e.message})`); continue; }
-      await this._settleAck(settleMs);
-      const diff = this.diffSince(before);
-      if (diff.length) {
-        say(`  ${variant.id}: REACTION  ${P.toHex(frame)}`);
-        for (const d of diff) say(`      ${d.key}: ${d.note}`);
-        say(`      (${variant.note})`);
-        if (!winner) winner = variant.id;
-      } else {
-        say(`  ${variant.id}: nothing changed`);
-      }
-    }
-
-    say('');
-    say(winner ? `First reaction came from "${winner}".`
-               : 'No candidate produced any change in the table\'s status frames.');
-    return { lines: lines.join('\n'), winner };
-  }
-
-  async sweepBrightness({ onProgress = null } = {}) {
-    const target = 20;
-    const res = await this._sweep('Brightness', P.BRIGHTNESS_VARIANTS, v => v.build(target), { onProgress });
-    if (res.winner) { this.brightnessVariant = res.winner; }
-    return res;
-  }
-
-  async sweepColour({ onProgress = null } = {}) {
-    const palette = this.palette || [];
-    const target = (palette.find(c => c.token === 'blue') || { token: 'blue' }).token;
-    const idx = palette.findIndex(c => c.token === target);
-    const res = await this._sweep('Colour', P.COLOR_VARIANTS,
-      v => v.build(target, idx < 0 ? 3 : idx), { onProgress });
-    if (res.winner) { this.colorVariant = res.winner; }
-    return res;
-  }
-
-  // Walk the 0x14 control family, which is the one this table demonstrably
-  // obeys, and report what each subtype disturbs. Exploratory: subtypes that
-  // are not already understood are only sent when the caller opts in.
-  async probeControlSubtypes({ onProgress = null, value = 0x14, includeUnknown = false } = {}) {
-    if (!this.connected) throw new Error('not connected');
-    const lines = [];
-    const say = t => { lines.push(t); onProgress?.(t, lines); };
-
-    const known = {
-      0x01: 'draw pattern', 0x02: 'draw from playlist', 0x03: 'play/pause',
-      0x04: 'next', 0x05: 'previous', 0x06: 'speed', 0x07: 'brightness',
-      0x0a: 'random mode', 0x0b: 'loop mode', 0x0d: 'select palette colour',
-      0x0f: 'show colour', 0x10: 'power flag',
-    };
-    // Never send these, whatever the caller asks for.
-    //   0x0c resets the controller (documented as reserved, "don't send").
-    //   0x10 power=false parks the ball and then ignores plays until a
-    //        play/pause toggle, which looks exactly like a dead table.
-    const FORBIDDEN = {
-      0x0c: 'resets the controller',
-      0x10: 'power flag; false parks the ball and blocks later plays',
-    };
-    const subtypes = [];
-    for (let i = 0x00; i <= 0x12; i++) {
-      if (known[i] || FORBIDDEN[i]) continue;
-      subtypes.push(i);
-    }
-
-    say(`Scanning 0x14 subtypes with value 0x${P.hex2(value)}.`);
-    say('Known subtypes are skipped. This moves the table.');
-    for (const [sub, why] of Object.entries(FORBIDDEN)) {
-      say(`Never sent: 0x${P.hex2(Number(sub))} -- ${why}.`);
-    }
-    say('');
-    if (!includeUnknown) { say('(not enabled)'); return { lines: lines.join('\n'), winner: null }; }
-
-    for (const sub of subtypes) {
-      if (FORBIDDEN[sub]) { say(`  0x${P.hex2(sub)}: skipped (${FORBIDDEN[sub]})`); continue; }
-      const before = this.statusSnapshot();
-      const frame = P.wrapCommand(0x14, P.hex2(sub) + P.hex2(value));
-      try { await this.sendControl(frame, { retries: 1, label: `probe 14/${P.hex2(sub)}` }); }
-      catch (e) { say(`  0x${P.hex2(sub)}: send failed (${e.message})`); continue; }
-      await this._settleAck(2400);
-      const diff = this.diffSince(before);
-      if (diff.length) {
-        say(`  0x${P.hex2(sub)}: REACTION  ${P.toHex(frame)}`);
-        for (const d of diff) say(`      ${d.key}: ${d.note}`);
-      } else {
-        say(`  0x${P.hex2(sub)}: nothing`);
-      }
-    }
-    say('');
-    say('Scan complete.');
-    return { lines: lines.join('\n'), winner: null };
-  }
-
-  // Try each documented upload-data command id with a one-packet pattern.
-  async sweepUpload(slot, { onProgress = null } = {}) {
-    if (!this.connected) throw new Error('not connected');
-    const lines = [];
-    const say = t => { lines.push(t); onProgress?.(t, lines); };
-    if (!slot) { say('Pick a free slot first.'); return { lines: lines.join('\n'), winner: null }; }
-
-    const pts = [];
-    for (let i = 0; i < 40; i++) pts.push([Math.round(i * 9000), Math.round(40000 + i * 1200)]);
-
-    say(`Upload sweep into slot ${slot}, one packet per attempt.`);
-    let winner = null;
-    for (const variant of P.UPLOAD_DATA_VARIANTS) {
-      this.uploadDataVariant = variant.id;
-      say(`  trying ${variant.id} (${variant.note})`);
-      try {
-        const res = await this.upload(slot, pts, {});
-        if (res.verified) {
-          say(`    COMMITTED (marker=${res.commitMarker} present=${res.present})`);
-          winner = variant.id;
-          break;
-        }
-        say(`    no commit (marker=${res.commitMarker} present=${res.present})`);
-      } catch (e) {
-        say(`    failed: ${e.message}`);
-      }
-    }
-    if (winner) say(`\nAdopted "${winner}" for upload data.`);
-    else { this.uploadDataVariant = '0x53'; say('\nNo upload variant committed.'); }
-    return { lines: lines.join('\n'), winner };
-  }
-
-  // -------------------------------------------------------------- diagnostics
-
-  // Exercise each command in isolation and report what the table did about it.
-  // The state frame carries the active colour, brightness and pattern, so most
-  // commands can be checked rather than assumed.
   async runDiagnostics({ onProgress = null, uploadSlot = 0 } = {}) {
     if (!this.connected) throw new Error('not connected');
     const lines = [];
@@ -4037,7 +3888,17 @@ class DriftTable extends EventTarget {
           const gap = Date.now() - lastSend;
           longestGap = Math.max(longestGap, gap);
           if (gap > 2000) this.trace('UPLOAD', `slow upload: ${(gap / 1000).toFixed(1)}s before page ${i + 1}`);
-          await this.send(P.buildUploadDataPacket(i + 1, pages[i]));
+          const frame = P.buildUploadDataPacket(i + 1, pages[i]);
+          await this.send(frame);
+          // Every page used to go out untraced, so a stalled upload looked in
+          // the log exactly like one that sent no pages at all. Log enough to
+          // tell those apart without burying everything else.
+          const worthLogging = attempt > 1 || i === 0 || i === pages.length - 1 ||
+            (i + 1) % 25 === 0;
+          if (worthLogging) {
+            this.trace('UPLOAD', `page ${i + 1}/${pages.length}` +
+              `${attempt > 1 ? ` (resend, attempt ${attempt})` : ''} ${P.toHex(frame)}`);
+          }
           lastSend = Date.now();
           sent++;
           stage = `after page ${i + 1} of ${pages.length} ` +
@@ -4166,6 +4027,54 @@ const DECODE_VECTORS = [
   ['upload_failed', '7b07b40550c34e', 'uploadFailed'],
   ['alarm_fatal_10_13', '7b0a3701020a000d00d6', 'alarm'],
 ];
+
+// Every (command, action) pair the two working clients are known to send,
+// generated by reading their source: see verify/provenance.mjs. The value is
+// where the evidence comes from. Used to audit what this run actually sent.
+const KNOWN_FRAMES = {
+ "16/1": "drifted",
+ "16/2": "drifted",
+ "16/3": "drifted",
+ "16/8": "drifted",
+ "17/1": "drifted",
+ "17/2": "drifted",
+ "17/3": "drifted",
+ "17/4": "drifted,ha,vector",
+ "17/5": "drifted",
+ "18/2": "drifted,ha,vector",
+ "19/1": "drifted,ha,vector",
+ "19/2": "drifted,ha,vector",
+ "19/3": "drifted,ha,vector",
+ "20/1": "drifted,ha,vector",
+ "20/10": "drifted,ha,vector",
+ "20/11": "drifted,ha",
+ "20/13": "drifted,ha,vector",
+ "20/15": "drifted,ha,vector",
+ "20/16": "drifted,ha",
+ "20/2": "drifted,ha",
+ "20/3": "drifted,ha,vector",
+ "20/4": "drifted,ha",
+ "20/5": "drifted,ha",
+ "20/6": "drifted,ha,vector",
+ "20/7": "drifted,ha,vector",
+ "49/1": "drifted",
+ "49/2": "drifted",
+ "49/3": "drifted",
+ "49/4": "drifted",
+ "50/2": "drifted",
+ "52/1": "drifted",
+ "52/2": "drifted",
+ "52/3": "drifted",
+ "52/5": "drifted",
+ "52/6": "drifted",
+ "53/1": "drifted",
+ "54/3": "drifted",
+ "79/1": "drifted",
+ "80/1": "drifted",
+ "80/2": "drifted,ha,vector",
+ "80/none": "drifted,vector",
+ "83/1": "drifted,ha,vector"
+};
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const hex = f => Array.from(f).map(b => b.toString(16).padStart(2, '0')).join('');
@@ -4454,10 +4363,17 @@ class SelfTest {
     this.say('');
   }
 
-  async playlistCheck({ name = 'selftest' } = {}) {
+  async playlistCheck({ name = 'selftest', afterFailedUpload = false } = {}) {
     const t = this.table;
     this.say('--- 7. playlists ---');
     if (!t.connected) { this.say('    not connected; skipped.'); this.say(''); return; }
+    if (afterFailedUpload) {
+      this.record('write a playlist', null,
+        'skipped: the upload above did not finish, so the table still has that ' +
+        'transfer open and refuses other file work until it times out');
+      this.say('');
+      return;
+    }
     const ids = (t.patternIds || []).filter(id => id > 0).slice(0, P.PLAYLIST_MAX_IDS);
     if (!ids.length) { this.record('write a playlist', null, 'no stored patterns to put in one'); this.say(''); return; }
     try {
@@ -4478,9 +4394,47 @@ class SelfTest {
     this.say('');
   }
 
+  // What actually went out, audited against the frames the two working clients
+  // are known to send. This is the check that answers "is this app talking the
+  // real protocol, or something it made up?" -- after the fact, from the wire.
+  sentFrameAudit() {
+    const t = this.table;
+    this.say('--- 8. every frame this run sent, and where it comes from ---');
+    const sent = [...(t.sentKinds || new Map()).entries()]
+      .sort((a, b) => b[1] - a[1]);
+    if (!sent.length) { this.say('    nothing was sent.'); this.say(''); return; }
+    const unknown = [];
+    for (const [k, n] of sent) {
+      const [cmd, action] = k.split('/');
+      const label = `0x${Number(cmd).toString(16).padStart(2, '0')}/${action}`;
+      const evidence = KNOWN_FRAMES[k];
+      if (!evidence) unknown.push(label);
+      this.say(`    ${label.padEnd(10)} x${String(n).padEnd(5)} ` +
+        `${evidence ? `known from: ${evidence}` : '*** NOT SENT BY EITHER WORKING CLIENT ***'}`);
+    }
+    this.record('every frame sent is one a working client also sends',
+      unknown.length === 0,
+      unknown.length ? `unknown: ${unknown.join(', ')}` :
+        `${sent.length} distinct frame kinds, all accounted for`);
+    this.say('');
+  }
+
+  guardCheck() {
+    const t = this.table;
+    this.say('--- 9. frames refused before transmission ---');
+    const n = t.blockedSends || 0;
+    this.record('nothing tried to send a frame that must never be sent', n === 0,
+      n === 0 ? '' : `${n} refused - see the BLOCKED lines in the log below`);
+    if (n === 0) {
+      this.say('    (the controller reset, the power flag and firmware update are');
+      this.say('     refused in the transport, whatever asks for them)');
+    }
+    this.say('');
+  }
+
   linkStats() {
     const t = this.table;
-    this.say('--- 8. link statistics ---');
+    this.say('--- 10. link statistics ---');
     this.say(`    frames in              ${t.rxCounter}`);
     this.say(`    frames out             ${t.txCounter}`);
     this.say(`    status packets         ${t.stateSeq}`);
@@ -4500,7 +4454,7 @@ class SelfTest {
   }
 
   tail(limit = 400) {
-    this.say(`--- 9. last ${limit} log lines ---`);
+    this.say(`--- 11. last ${limit} log lines ---`);
     for (const e of (this.table.log || []).slice(-limit)) {
       const ts = new Date(e.t).toLocaleTimeString([], { hour12: false });
       this.say(`${ts} ${String(e.kind).padEnd(8)} ${e.message}${e.repeat > 1 ? ` (x${e.repeat})` : ''}`);
@@ -4532,8 +4486,18 @@ class SelfTest {
     this.handshakeChecks();
     this.alarmChecks();
     await this.liveChecks();
-    if (upload && !this.cancelled) await this.uploadCheck();
-    if (playlist && !this.cancelled) await this.playlistCheck();
+    let uploadFailed = false;
+    if (upload && !this.cancelled) {
+      await this.uploadCheck();
+      const r = this.results.find(x => x.name.startsWith('upload into slot'));
+      uploadFailed = Boolean(r && r.ok === false);
+      // Give the table time to close a transfer that did not finish, so the
+      // next section is not testing a table that is still busy.
+      if (uploadFailed) { this.say('    waiting 6s for the table to close that transfer...'); await sleep(6000); }
+    }
+    if (playlist && !this.cancelled) await this.playlistCheck({ afterFailedUpload: uploadFailed });
+    this.sentFrameAudit();
+    this.guardCheck();
     this.linkStats();
     this.tail(logLines);
     if (this.cancelled) this.say('*** the run was stopped early ***');
@@ -4541,7 +4505,7 @@ class SelfTest {
   }
 }
 
-return { SPEC_VECTORS, DECODE_VECTORS, SelfTest };
+return { SPEC_VECTORS, DECODE_VECTORS, KNOWN_FRAMES, SelfTest };
 })();
 
 const { DriftTable, TIMING } = BLE;
@@ -4554,7 +4518,7 @@ const { SelfTest } = ST;
 
 
 
-const BUILD = '20261207-0018';
+const BUILD = '20261207-0019';
 const $ = sel => document.querySelector(sel);
 const $$ = sel => Array.from(document.querySelectorAll(sel));
 const fmt = n => n.toLocaleString();
@@ -4591,6 +4555,7 @@ function showView(name) {
   if (name === 'lists') renderLists();
   if (name === 'settings') {
     renderLog();
+    renderBlocked();
     if (table.inventory?.length) $('#diagInv').textContent = table.inventory.join('\n');
   }
 }
@@ -5556,7 +5521,6 @@ function suggestSlot() {
   if (next) {
     $('#slot').value = next;
     if ($('#diagSlot').value === '0') $('#diagSlot').value = next;
-    $('#sweepSlot').value = next;
   }
 }
 
@@ -5678,8 +5642,6 @@ $('#xferMode').addEventListener('change', () => {
   toast('Transfer mode set');
 });
 
-bindSwitch($('#swProbeOk'), false, () => {});
-
 table.pauseDuringUpload = settings.pauseDuringUpload !== false;
 bindSwitch($('#swPauseUpload'), table.pauseDuringUpload,
   v => { table.pauseDuringUpload = v; persist({ pauseDuringUpload: v }); });
@@ -5690,63 +5652,23 @@ bindSwitch($('#swVerbose'), table.verbose, v => { table.verbose = v; persist({ v
 $('#namePrefix').value = settings.namePrefix || '';
 $('#namePrefix').addEventListener('change', () => persist({ namePrefix: $('#namePrefix').value.trim() }));
 
-// Adopted command encodings, learned by sweeping.
-table.brightnessVariant = settings.brightnessVariant || null;
-table.colorVariant = settings.colorVariant || null;
-table.uploadDataVariant = settings.uploadDataVariant || '0x53';
-
-function showAdopted() {
-  const bits = [
-    table.brightnessVariant ? `bright=${table.brightnessVariant}` : null,
-    table.colorVariant ? `colour=${table.colorVariant}` : null,
-    table.uploadDataVariant !== '0x53' ? `upload=${table.uploadDataVariant}` : null,
-  ].filter(Boolean);
-  $('#adopted').textContent = bits.length ? bits.join('  ') : 'defaults';
+// Any encoding choice saved by an older build is discarded. Those sweeps picked
+// whichever encoding the table seemed to obey, and one of the candidates for
+// brightness was 0x14/12 -- the controller reset. Once it had been picked and
+// saved, every brightness change reset the table.
+if (settings.brightnessVariant || settings.colorVariant || settings.uploadVariant) {
+  persist({ brightnessVariant: null, colorVariant: null, uploadVariant: null });
 }
 
-let sweepText = '';
-async function runSweep(btn, fn) {
-  if (!table.connected) { toast('Connect first', true); return; }
-  const out = $('#sweepOut');
-  out.classList.remove('hidden');
-  out.textContent = 'Sweeping…';
-  btn.disabled = true;
-  try {
-    const res = await fn((_l, all) => { out.textContent = all.join('\n'); out.scrollTop = out.scrollHeight; });
-    sweepText = res.lines;
-    persist({
-      brightnessVariant: table.brightnessVariant,
-      colorVariant: table.colorVariant,
-      uploadDataVariant: table.uploadDataVariant,
-    });
-    showAdopted();
-    $('#btnCopySweep').classList.remove('hidden');
-    toast(res.winner ? `Found: ${res.winner}` : 'No candidate worked', !res.winner);
-  } catch (e) {
-    out.textContent += `\n\nFAILED: ${e.message}`;
-    toast(e.message, true);
-  } finally {
-    btn.disabled = false;
-  }
+// The transmit guard refuses a few frames outright. Showing the count makes it
+// obvious if anything is still trying to send one.
+function renderBlocked() {
+  const el = $('#blockedCount');
+  if (!el) return;
+  const n = table.blockedSends || 0;
+  el.textContent = String(n);
+  el.style.color = n > 0 ? '#ffb4b8' : '';
 }
-$('#btnSweepBright').addEventListener('click', e =>
-  runSweep(e.target, p => table.sweepBrightness({ onProgress: p })));
-$('#btnSweepColour').addEventListener('click', e =>
-  runSweep(e.target, p => table.sweepColour({ onProgress: p })));
-$('#btnSweepUpload').addEventListener('click', e =>
-  runSweep(e.target, p => table.sweepUpload(Number($('#sweepSlot').value) || 0, { onProgress: p })));
-$('#btnProbeSubtypes').addEventListener('click', e => {
-  if (!$('#swProbeOk').classList.contains('on')) {
-    toast('Tick the box to confirm first', true);
-    return;
-  }
-  runSweep(e.target, p => table.probeControlSubtypes({ onProgress: p, includeUnknown: true }));
-});
-$('#btnCopySweep').addEventListener('click', async () => {
-  try { await navigator.clipboard.writeText(sweepText); toast('Copied'); }
-  catch { toast('Could not copy', true); }
-});
-showAdopted();
 
 let diagText = '';
 $('#btnDiag').addEventListener('click', async () => {
