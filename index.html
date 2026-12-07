@@ -559,6 +559,15 @@ nav button.on{color:var(--sand)}
       </div>
 
       <div class="card">
+        <h2>Can we move the marble?</h2>
+        <div class="note">The short one. No uploads, no lighting, no encoders &mdash; just the
+        commands that replay what the table already holds, one at a time with time to watch the
+        ball. About a minute. Start here: if these move the ball, driving the table works and the
+        only thing left is getting your own patterns onto it.</div>
+        <button class="btn primary full" id="btnTestMarble" style="margin-top:12px">Run the marble test</button>
+      </div>
+
+      <div class="card">
         <h2>Test everything</h2>
         <div class="note">One run that checks all of it and writes a single report: whether this
         build encodes the protocol correctly, what the table said during the handshake, every
@@ -3196,7 +3205,7 @@ class DriftTable extends EventTarget {
     else await this.writeChar.writeValue(chunk);
   }
 
-  async send(bytes, { withResponse = null, label = '' } = {}) {
+  async send(bytes, { withResponse = null, label = '', chunkSize = null } = {}) {
     if (!this.writeChar) throw new Error('not connected');
     const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
 
@@ -3220,7 +3229,7 @@ class DriftTable extends EventTarget {
     }
 
     const resp = withResponse === null ? this.writeWithResponse : withResponse;
-    const limit = this.writeChunkSize;
+    const limit = chunkSize === null ? this.writeChunkSize : chunkSize;
 
     // One frame, one critical section. A split frame must not be interleaved
     // with another write - a heartbeat reply landing between two chunks would
@@ -3829,6 +3838,34 @@ class DriftTable extends EventTarget {
     return lines.join('\n');
   }
 
+  // How a page-sized frame can be written, and why the choice matters.
+  //
+  // Write Without Response is an ATT_WRITE_CMD: its payload is capped at
+  // MTU - 3 and there is no long-write procedure for it. These tables expose
+  // ffe0/ffe9/ffe4, a serial-bridge module that commonly negotiates MTU 23, so
+  // a 168-byte page sent that way is invalid -- and the stack drops it without
+  // raising anything. Every command this app got working is 20 bytes or fewer;
+  // the page is the only frame that is not.
+  //
+  // Write With Response is an ATT_WRITE_REQ, which the stack performs as
+  // Prepare Write / Execute Write when the payload is larger than MTU - 3.
+  // That is correct at any MTU. drifted does not need it because CoreBluetooth
+  // negotiates 185 and the page fits in one write.
+  static PAGE_WRITE_MODES = [
+    { id: 'response-whole', label: 'whole frame, with response',
+      chunkSize: 0, withResponse: true,
+      why: 'valid at any MTU: the stack uses the long-write procedure' },
+    { id: 'noresponse-whole', label: 'whole frame, no response',
+      chunkSize: 0, withResponse: false,
+      why: 'what both working clients do, but only valid if the MTU is large enough' },
+    { id: 'response-chunk20', label: '20-byte pieces, with response',
+      chunkSize: 20, withResponse: true,
+      why: 'fits the smallest MTU and is flow-controlled, if the table reassembles' },
+    { id: 'noresponse-chunk20', label: '20-byte pieces, no response',
+      chunkSize: 20, withResponse: false,
+      why: 'fits the smallest MTU but has no flow control' },
+  ];
+
   // -------------------------------------------------------------- upload
 
   // Port of DriftedKit's DriftTable.upload. The sequence and every timing in it
@@ -3837,7 +3874,10 @@ class DriftTable extends EventTarget {
   // and restarts the handshake), a pause before End, a 15 s wait for the
   // completion reply, and a growing tail when the table reports an empty
   // missing-page list.
-  async upload(patternId, points, { onProgress = null, signal = null } = {}) {
+  async upload(patternId, points, { onProgress = null, signal = null,
+                                   pageWriteMode = null } = {}) {
+    const mode = DriftTable.PAGE_WRITE_MODES.find(m => m.id === pageWriteMode) ||
+      DriftTable.PAGE_WRITE_MODES[0];
     if (!this.connected) throw new Error('not connected');
     if (!points || !points.length) throw new Error('pattern is empty');
 
@@ -3858,7 +3898,8 @@ class DriftTable extends EventTarget {
     // because clamping a millidegree value into a u16 saturates it.
     const wire = P.normalizePointsForU16(points);
     const pages = P.chunkPoints(wire, P.UPLOAD_CHUNK_POINTS);
-    this.trace('UPLOAD', `pattern ${patternId}: ${points.length} points, ${pages.length} pages`);
+    this.trace('UPLOAD', `pattern ${patternId}: ${points.length} points, ${pages.length} pages, ` +
+      `pages written as ${mode.label}`);
 
     const abort = () => { if (signal && signal.aborted) throw new Error('upload cancelled'); };
     const startedAt = Date.now();
@@ -3936,7 +3977,7 @@ class DriftTable extends EventTarget {
           longestGap = Math.max(longestGap, gap);
           if (gap > 2000) this.trace('UPLOAD', `slow upload: ${(gap / 1000).toFixed(1)}s before page ${i + 1}`);
           const frame = P.buildUploadDataPacket(i + 1, pages[i]);
-          await this.send(frame);
+          await this.send(frame, { chunkSize: mode.chunkSize, withResponse: mode.withResponse });
           // Every page used to go out untraced, so a stalled upload looked in
           // the log exactly like one that sent no pages at all. Log enough to
           // tell those apart without burying everything else.
@@ -3986,6 +4027,7 @@ class DriftTable extends EventTarget {
             packetCount: pages.length,
             pagesSent: sent,
             seconds: (Date.now() - startedAt) / 1000,
+            pageWriteMode: mode.id,
             longestGapSeconds: longestGap / 1000,
           };
         }
@@ -4513,6 +4555,74 @@ class SelfTest {
     this.say('');
   }
 
+  // The simplest possible question: can we move the ball at all?
+  //
+  // No uploads, no lighting, nothing clever -- just the commands that replay
+  // what the table already holds, one at a time, with time to watch. If these
+  // work and uploading does not, the problem is getting a pattern onto the
+  // table, not driving it.
+  async marbleBasics() {
+    const t = this.table;
+    this.say('=== CAN WE MOVE THE MARBLE? ===');
+    if (!t.connected) { this.say('    not connected; skipped.'); this.say(''); return; }
+    const ids = (t.patternIds || []).filter(id => id > 0);
+    this.say(`    the table holds ${ids.length} pattern${ids.length === 1 ? '' : 's'}: ${ids.join(', ') || 'none'}`);
+    this.say('    WATCH THE BALL. Each step is one command.');
+    this.say('');
+
+    const step = async (label, watch, send, settleMs = 6000) => {
+      if (this.cancelled) { this.record(label, null, 'cancelled'); return; }
+      const mark = t.stateSeq;
+      const was = t.state ? { id: t.state.currentId, st: t.state.playState,
+                              prog: t.state.progressRaw, speed: t.state.speedRaw } : null;
+      this.say(`    >>> ${label} -- ${watch}`);
+      try { await send(); }
+      catch (e) { this.record(label, false, `refused: ${e.message}`); return; }
+      await sleep(settleMs);
+      const now = await this.freshState(mark, 2500);
+      if (!now) { this.record(label, null, 'no status frame came back'); return; }
+      const moved = was && now.progressRaw !== was.prog;
+      const changed = [];
+      if (was && now.currentId !== was.id) changed.push(`pattern ${was.id} -> ${now.currentId}`);
+      if (was && now.playState !== was.st) changed.push(`status ${was.st} -> ${now.playState}`);
+      if (was && now.speedRaw !== was.speed) changed.push(`speed ${was.speed} -> ${now.speedRaw}`);
+      if (moved) changed.push(`progress moved (${Math.round(was.prog / 100)}% -> ${now.progressPct}%)`);
+      this.record(label, changed.length > 0,
+        changed.length ? changed.join(', ')
+          : `nothing changed: still pattern ${now.currentId}, status ${now.playState}, ` +
+            `progress ${now.progressPct}%`);
+    };
+
+    // Progress advancing on its own is the baseline: it means the ball is moving.
+    const p0 = t.state ? t.state.progressRaw : null;
+    await sleep(5000);
+    const p1 = t.state ? t.state.progressRaw : null;
+    this.record('the ball is moving right now (progress advances on its own)',
+      p0 !== null && p1 !== null && p1 !== p0,
+      p0 === null ? 'no status frame' : `progress ${Math.round(p0 / 100)}% -> ${Math.round(p1 / 100)}%`);
+    this.say('');
+
+    await step('play/pause (should stop the ball)', 'the ball should stop within a second',
+      () => t.send(P.TOGGLE_PLAY_PAUSE, { label: 'play/pause' }));
+    await step('play/pause again (should start it)', 'the ball should start moving again',
+      () => t.send(P.TOGGLE_PLAY_PAUSE, { label: 'play/pause' }));
+    await step('speed to the minimum', 'the ball should visibly slow down',
+      () => t.send(P.setSpeedRaw(30), { label: 'speed raw 30' }));
+    await step('speed to the maximum', 'the ball should speed up',
+      () => t.send(P.setSpeedRaw(75), { label: 'speed raw 75' }));
+    await step('next pattern', 'the ball should restart, or move to another pattern',
+      () => t.send(P.NEXT_PATTERN, { label: 'next' }), 10000);
+    if (ids.length) {
+      await step(`draw pattern ${ids[0]}`, 'the ball should travel to that pattern and draw it',
+        () => t.send(P.startPattern(ids[0]), { label: `draw ${ids[0]}` }), 12000);
+    }
+
+    this.say('');
+    this.say('    If those all moved the ball, driving the table works and the only');
+    this.say('    thing left is getting your own patterns onto it.');
+    this.say('');
+  }
+
   async uploadCheck({ slot = 50000 } = {}) {
     const t = this.table;
     this.say('--- 6. upload ---');
@@ -4532,23 +4642,50 @@ class SelfTest {
     // uses, so a failure here is directly comparable to it.
     const points = [];
     for (let i = 0; i < 41; i++) points.push([(i * 9000) % 360000, 50000]);
-    this.say(`    sending a 41-point circle to slot ${slot} (2 pages)`);
-    const t0 = Date.now();
-    try {
-      const res = await t.upload(slot, points);
-      this.record(`upload into slot ${slot}`, Boolean(res && res.verified),
-        res && res.verified
-          ? `stored, confirmed by the table in ${res.seconds.toFixed(1)}s ` +
-            `(longest gap between pages ${res.longestGapSeconds.toFixed(1)}s)`
-          : 'finished without the table confirming it');
-      if (res && res.verified) {
-        const listed = (t.patternIds || []).includes(slot);
-        this.record(`slot ${slot} now in the table's pattern list`, listed,
-          listed ? '' : 'the table confirmed the store but does not list it');
+    this.say('    A page is 168 bytes, and that is the only frame this app sends');
+    this.say('    that is bigger than 20. How it is written to the characteristic');
+    this.say('    decides whether it arrives at all, so each way is tried in turn');
+    this.say('    until the table says "stored".');
+    this.say('');
+
+    const modes = this.table.constructor.PAGE_WRITE_MODES;
+    let stored = null;
+    for (const mode of modes) {
+      if (this.cancelled) break;
+      this.say(`    >>> ${mode.label}`);
+      this.say(`        ${mode.why}`);
+      const t0 = Date.now();
+      try {
+        const res = await t.upload(slot, points, { pageWriteMode: mode.id });
+        if (res && res.verified) {
+          stored = mode;
+          this.record(`upload into slot ${slot} using ${mode.label}`, true,
+            `STORED, confirmed by the table in ${res.seconds.toFixed(1)}s`);
+          break;
+        }
+        this.record(`upload into slot ${slot} using ${mode.label}`, false,
+          'finished without the table confirming it');
+      } catch (e) {
+        this.record(`upload into slot ${slot} using ${mode.label}`, false,
+          `${e.message} (after ${((Date.now() - t0) / 1000).toFixed(1)}s)`);
       }
-    } catch (e) {
-      this.record(`upload into slot ${slot}`, false,
-        `${e.message} (after ${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+      // Let the table time out the transfer it still has open.
+      this.say('        waiting 7s for the table to close that transfer...');
+      await sleep(7000);
+    }
+
+    if (stored) {
+      const listed = (t.patternIds || []).includes(slot);
+      this.record(`slot ${slot} now in the table's pattern list`, listed,
+        listed ? '' : 'the table confirmed the store but does not list it');
+      this.say('');
+      this.say(`    *** ${stored.label} is the one that works on this table. ***`);
+      this.say('    Set that on the Settings tab and uploads will use it.');
+    } else {
+      this.say('');
+      this.say('    None of the four worked, so the page is not reaching the table');
+      this.say('    by any of them. That is worth knowing: it rules out the write');
+      this.say('    method and points at the page itself or at this firmware.');
     }
     this.say('');
   }
@@ -4670,11 +4807,24 @@ class SelfTest {
 
   // Everything, in an order that puts the cheap checks first so a report is
   // useful even if the run is stopped early.
+  // The marble question on its own: no uploads, no lighting, no encoders.
+  async runMarbleOnly({ logLines = 200 } = {}) {
+    this.sectionHeader();
+    this.handshakeChecks();
+    this.alarmChecks();
+    await this.marbleBasics();
+    this.sentFrameAudit();
+    this.linkStats();
+    this.tail(logLines);
+    return this.summary();
+  }
+
   async runAll({ upload = true, playlist = true, lighting = false, logLines = 400 } = {}) {
     this.sectionHeader();
     this.offlineChecks();
     this.handshakeChecks();
     this.alarmChecks();
+    await this.marbleBasics();
     await this.liveChecks();
     let uploadFailed = false;
     if (upload && !this.cancelled) {
@@ -4709,7 +4859,7 @@ const { SelfTest } = ST;
 
 
 
-const BUILD = '20261207-0021';
+const BUILD = '20261207-0022';
 const $ = sel => document.querySelector(sel);
 const $$ = sel => Array.from(document.querySelectorAll(sel));
 const fmt = n => n.toLocaleString();
@@ -5901,7 +6051,7 @@ $('#swTestUpload').addEventListener('click', e => e.currentTarget.classList.togg
 $('#swTestList').addEventListener('click', e => e.currentTarget.classList.toggle('on'));
 $('#swTestLight').addEventListener('click', e => e.currentTarget.classList.toggle('on'));
 
-$('#btnTestAll').addEventListener('click', async () => {
+async function runTestSuite(which) {
   if (runningTest) return;
   if (!table.connected) { toast('Connect to the table first', true); return; }
 
@@ -5912,6 +6062,7 @@ $('#btnTestAll').addEventListener('click', async () => {
   $('#testActions').classList.add('hidden');
   $('#btnTestStop').classList.remove('hidden');
   $('#btnTestAll').disabled = true;
+  $('#btnTestMarble').disabled = true;
   out.textContent = '';
 
   // Painting every line as it arrives is too slow for a long report, so the
@@ -5936,11 +6087,13 @@ $('#btnTestAll').addEventListener('click', async () => {
 
   let totals = null;
   try {
-    totals = await test.runAll({
-      upload: $('#swTestUpload').classList.contains('on'),
-      playlist: $('#swTestList').classList.contains('on'),
-      lighting: $('#swTestLight').classList.contains('on'),
-    });
+    totals = which === 'marble'
+      ? await test.runMarbleOnly({})
+      : await test.runAll({
+        upload: $('#swTestUpload').classList.contains('on'),
+        playlist: $('#swTestList').classList.contains('on'),
+        lighting: $('#swTestLight').classList.contains('on'),
+      });
   } catch (e) {
     test.say('');
     test.say(`*** the run stopped with an error: ${e.message} ***`);
@@ -5949,6 +6102,7 @@ $('#btnTestAll').addEventListener('click', async () => {
     clearInterval(painter);
     dirty = true; paint();
     $('#btnTestAll').disabled = false;
+    $('#btnTestMarble').disabled = false;
     $('#btnTestStop').classList.add('hidden');
     $('#testActions').classList.remove('hidden');
     runningTest = null;
@@ -5960,7 +6114,10 @@ $('#btnTestAll').addEventListener('click', async () => {
   } else {
     prog.textContent = 'The run stopped early. Copy the report anyway.';
   }
-});
+}
+
+$('#btnTestAll').addEventListener('click', () => runTestSuite('all'));
+$('#btnTestMarble').addEventListener('click', () => runTestSuite('marble'));
 
 $('#btnTestStop').addEventListener('click', () => {
   if (runningTest) { runningTest.cancel(); toast('Stopping after this step'); }

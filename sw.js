@@ -5,7 +5,7 @@
 // ten-minute max-age. That made "network-first" quietly serve stale code after
 // an update. Revalidating explicitly fixes it - the server answers 304 when
 // nothing changed, so it stays cheap.
-const BUILD = '20261207-0021';
+const BUILD = '20261207-0022';
 const CACHE = 'drift-studio-' + BUILD;
 // Nothing is precached on install. The app is one document, so there is no
 // module graph to get half-updated, and caching only what we actually fetch
