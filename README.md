@@ -79,25 +79,66 @@ heartbeats and auto-ACK state frames. There is no query command — the table pu
 own, and sending ACK frames nudges the firmware into emitting pattern lists and state.
 
 ### The angle lane
-This is the subtle part. Upload encodes angle as `millidegrees / 6` in a u16, so the table can
-only represent `[0, 393.216)` degrees at a 0.006° quantum — barely more than one turn. A point
-at angle φ can be written as φ, or as φ+360 when φ ≤ 33.216.
+Each point on the wire is two u16: theta as `millidegrees / 6`, and radius as `rho x 50000`.
+The theta field is a u16, but the firmware only accepts **0..59999** — exactly one turn at a
+0.006 degree quantum. Values above that are out of range, not a second lap.
 
-A pattern that winds many times therefore cannot be encoded monotonically. `src/convert.js`
-solves the branch choice for the whole sequence with dynamic programming, weighting angular
-jumps by radius so unavoidable seams get pushed into the centre where the sand hides them. This
-is a direct port of the original `visual-sync` mode and produces **byte-identical output** to
-the Python converter (verified on 46,102 points across two patterns).
+Theta is therefore sent modulo 360, and the table unwraps it only across the 314->46 degree
+boundary. Two consequences, both of which bite:
+
+- **Consecutive points must be under about 45 degrees apart** or the ball takes the long way
+  round. `src/convert.js` densifies first (default 28 degrees, the reference client's own
+  recommendation of 0.5 rad), interpolating radius alongside angle, and only then wraps.
+- **Winding is not encodable.** There is no second branch to choose, so there is no branch
+  choice to solve.
+
+This is a deliberate divergence from the Python converter, which had both bugs: it emitted theta
+up to 65535 and left large steps in place. On the two reference patterns it produces 1593 and 114
+out-of-range points respectively, and leaves single steps of 152 and 116 degrees. `verify/convcheck.mjs`
+pins this precisely: with densifying off, output must be byte-identical to the Python converter
+**except** where Python went out of range and we reduce mod one turn, and any other difference
+fails. With the shipping defaults it asserts the firmware's own invariants instead.
 
 ### Upload
-`0x13` begin → N × `0x53` data packets (40 points each, angle ÷ 6, radius ÷ 2, little-endian
-u16) → `0x13` end, retried up to four times, then verified against a `0x34`/`0xB4` commit marker
-and a fresh pattern enumeration.
+`0x13/1` Start -> **wait for `0x34/2`** -> N x `0x53` pages (40 points each) at 100 ms ->
+`0x13/2` End -> `0x34/3`.
 
-Packets are paced at ~35 ms. Each write waits briefly for the table to answer, and the cadence
-is a **floor on total packet time** rather than an added delay — matching the native client. If
-the table stays silent for long enough, the wait is dropped and pacing falls back to cadence
-alone, so a quiet table cannot make uploads crawl.
+The waits are the whole point. The table ignores Start while a previous upload is still open, and
+pages sent before its go-ahead are discarded — which is what made uploads silently fail here for
+a long time. Only `0x34/3` means the pattern is stored:
+
+- `0x34/1` with a **non-empty** list names the pages to resend.
+- `0x34/1` with an **empty** list looks like success but means the closing pages were lost. The
+  upload stays open and five seconds later the table deletes the file. The client resends the tail
+  and sends End again.
+- `0x34/5` straight after Start means that id is the one currently drawing, so it is refused.
+
+Pages are paced at 100 ms, with an ACK keepalive at 1.2 s so the link never goes 2 s without a
+host frame (which resets the BLE session) and never 5 s between upload messages (which deletes the
+file). Custom patterns go in ids **50000 and up**: low ids belong to the HoMedics app, whose
+playlists keep referring to them after the patterns are gone.
+
+### What the table needs that is not obvious
+Every item here produced a symptom that looked like a dead table or a broken client.
+
+| Symptom | Cause |
+|---|---|
+| Stops after one pattern | `loop` is off, or the current playlist is empty. An empty playlist makes the table pick id 0, which it refuses. |
+| A fault repeats every second and nothing plays | Alarm codes 8-17 **latch until the table is power-cycled**. Nothing a client sends clears them. |
+| Alarm 10, "cannot open pattern file" | A playlist entry points at an id with no file. The HoMedics app's playlists empty out when their patterns are deleted. |
+| Colour reverts on disconnect | `0x14/15` alone is only a preview. It takes `0x14/15`, then `0x14/13 "Temp"`, then `0x11/4`, then the lamp level again. |
+| Lamp stays dark though commands are accepted | A lamp level of 0 latches off until a non-zero level is sent, even across `0x11/4`. |
+| Play does nothing | A table paused mid-pattern swallows the first play or two. Toggle play/pause first, then resend play until the state shows the pattern drawing. |
+| Stock patterns appear between yours | `random` mode is on. |
+| Table stops responding to plays entirely | `0x14/16` power=false parks the ball and plays are ignored until a play/pause toggle. The client never sends it. |
+
+Two commands are never sent, by construction rather than convention: `0x14/12`, which resets the
+controller, and `0x15/*`, which is firmware update. The subtype scanner refuses both even if asked.
+
+Playlists have limits the firmware does not check, so the client does: at most 20 ids (more
+overruns the controller's RAM and can crash it), names of 18 characters or fewer, and no id 0.
+Names outside a filesystem-safe set fail the save and leave a latched fault, so an unusable name
+is corrected before anything is sent rather than refused after.
 
 A screen wake lock is held for the duration. Switching apps mid-upload can still stall it.
 
@@ -135,16 +176,31 @@ verify/                    test suite (see below)
 ## Tests
 
 ```bash
-node verify/compare.mjs      # frame encoders vs the Python implementation + captured packets
-node verify/convcheck.mjs    # conversion vs convert_theta_rho.py, byte for byte
+node verify/compare.mjs      # frame encoders vs the Python client + captured packets
+node verify/realframes.mjs   # decoders against frames captured from a real ST-400
+node verify/convcheck.mjs    # conversion: parity with Python, plus the firmware's invariants
+python3 verify/apicheck.py   # static check that only real Web Bluetooth methods are called
+python3 verify/discovery.py  # GATT layout handling across five service shapes
 python3 verify/e2e.py        # full UI + upload against a simulated table (needs the server up)
-python3 verify/svgcheck.py   # SVG -> upload -> decode round-trip fidelity
+python3 verify/xfermodes.py  # uploads survive every chunking mode
+python3 verify/sweeps.py     # the encoding sweeps and what they adopt
+python3 verify/cachecheck.py # service worker serves fresh code after a deploy
 python3 verify/bundle.py     # rebuild dist/drift-studio.html
 ```
 
-`verify/mocktable.js` is a fake table that speaks the real wire protocol — heartbeats, init,
-pattern enumeration, state frames, upload commit markers — so the whole path can be exercised
-without hardware.
+`verify/mocktable.js` is a fake table speaking the real wire protocol — heartbeats, init, pattern
+enumeration, state frames in the documented `0x35/1` layout, the full upload handshake including a
+dropped tail page, playlist writes, and alarms.
+
+Two things this suite has learned to do, the hard way:
+
+- **The mock must mirror the hardware, not the client.** An early version implemented a method name
+  that does not exist in Web Bluetooth, so 37 tests validated a bug that failed instantly on a real
+  phone. `verify/apicheck.py` now checks call names against the spec, and the mock is written from
+  the protocol documentation rather than from whatever made the tests pass.
+- **A measuring instrument has to be checked against reality.** A sweep once reported "no effect"
+  for every colour variant while the table in the room was visibly changing colour; the fields it
+  compared were decoded from the wrong offsets. Verification now diffs whole status frames.
 
 `verify/convcheck.mjs` expects the Python reference output; regenerate it with
 `convert_theta_rho.py <pattern>.thr out.txt --conversion-mode visual-sync --reverse-winding`.
@@ -156,6 +212,10 @@ without hardware.
   alignment controls are for.
 * Wi-Fi-only models (11" ST-200/ST-250, 10" premium wood) use a different transport and are
   **not** supported.
-* Pattern deletion asks the table to clear a slot; firmware behaviour here is less well
-  characterised than upload.
-* Large uploads take a while. ~420 packets is roughly 20 seconds; the Studio estimates it.
+* Pattern deletion asks the table to clear a slot. Deleting an id the table does not have raises
+  alarm 13, which latches until a power-cycle, so only ids the table lists are deleted.
+* Large uploads take a while: pages are paced at 100 ms, so ~420 pages is around 45 seconds.
+* The corrected brightness, colour and light-mode encodings come from the protocol documentation
+  of a client known to drive this firmware, cross-checked against frames captured from this table.
+  They are not yet confirmed against the hardware here; the previous encodings demonstrably were
+  not working, and `verify/compare.mjs` records each divergence and its reason.
