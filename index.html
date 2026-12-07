@@ -574,6 +574,34 @@ nav button.on{color:var(--sand)}
       </div>
 
       <div class="card">
+        <h2>Test everything</h2>
+        <div class="note">One run that checks all of it and writes a single report: whether this
+        build encodes the protocol correctly, what the table said during the handshake, every
+        command one at a time with the table's own status as the verdict, an upload, and a playlist.
+        Then copy the whole thing in one go.
+        <br><br>Takes two to three minutes and will move the ball and change the light. It puts
+        your speed, lamp, colour and flags back afterwards, uploads only to slot 50000 and above,
+        and deletes nothing.</div>
+        <div class="gap"></div>
+        <label class="toggle" style="margin:0 0 6px">
+          <div><b>Include the upload test</b><div class="tiny">Sends a small circle to slot 50000</div></div>
+          <button class="sw on" id="swTestUpload"></button>
+        </label>
+        <label class="toggle" style="margin:0 0 10px">
+          <div><b>Include the playlist test</b><div class="tiny">Writes a playlist called &ldquo;selftest&rdquo; and selects it</div></div>
+          <button class="sw on" id="swTestList"></button>
+        </label>
+        <button class="btn primary full" id="btnTestAll">Run every test</button>
+        <button class="btn ghost full hidden" id="btnTestStop" style="margin-top:8px">Stop</button>
+        <div id="testProgress" class="tiny muted hidden" style="margin-top:10px"></div>
+        <div id="testOut" class="log mono hidden" style="margin-top:12px;max-height:420px"></div>
+        <div class="row hidden" id="testActions" style="margin-top:8px;gap:8px">
+          <button class="btn primary" id="btnCopyTest" style="flex:1">Copy the whole report</button>
+          <button class="btn ghost" id="btnSaveTest" style="flex:1">Save as a file</button>
+        </div>
+      </div>
+
+      <div class="card">
         <h2>Diagnostics report</h2>
         <div class="note">Runs each command on its own and reports whether the table's own status
         actually changed. Takes about a minute and will move the table. Send me the result.</div>
@@ -1530,6 +1558,18 @@ function classify(frame) {
 
   if (command === 0x31 && action === 1) return m('colorsBegin');
   if (command === 0x31 && action === 2) return m('colorsEnd');
+  if (command === 0x31 && action === 4) {
+    // The table's echo of light mode, same layout as the 0x11/4 we send.
+    const shifting = r.bool();
+    const shiftSeconds = r.u16();
+    const breathing = r.bool();
+    const level = r.u8();
+    if (shifting === null || shiftSeconds === null || breathing === null || level === null) {
+      return m('other');
+    }
+    return { ...m('lightModeEcho'), shifting, shiftSeconds, breathing,
+             level: Math.max(0, Math.min(100, level)) };
+  }
   if (command === 0x31 && action === 3) {
     const parsed = parseColors(r);
     return parsed ? { ...m('colors'), ...parsed } : m('other');
@@ -1616,6 +1656,8 @@ function describe(message) {
   switch (message.kind) {
     case 'state': return `${base} id=${message.state.currentId} status=${message.state.playState}`;
     case 'alarm': return `${base} ${message.severity}: ${message.text}`;
+    case 'lightModeEcho': return `${base} level=${message.level}` +
+      `${message.shifting ? ' shifting' : ''}${message.breathing ? ' breathing' : ''}`;
     case 'uploadMissingPages': return `${base} ${message.pages.length ? message.pages.join(',') : '(empty)'}`;
     case 'uploadStarted': case 'uploadComplete': case 'uploadFailed':
     case 'deleteComplete': case 'noStorage': return `${base} id=${message.patternId}`;
@@ -2890,6 +2932,7 @@ class DriftTable extends EventTarget {
     this.lastRxAt = 0;
     this.state = null;
     this.patternListSeq = 0;   // bumped each time the table sends a pattern page
+    this.stateSeq = 0;         // bumped on every 0x35/1, so a command can await a fresh one
     this.patternIds = [];
     this.playlistNames = [];
     this.palette = null;
@@ -3273,8 +3316,17 @@ class DriftTable extends EventTarget {
         break;
 
       case 'state':
+        this.stateSeq++;
         this.state = msg.state;
         this.emit('state', msg.state);
+        break;
+
+      case 'lightModeEcho':
+        this.lightMode = {
+          shifting: msg.shifting, breathing: msg.breathing,
+          shiftSeconds: msg.shiftSeconds, level: msg.level,
+        };
+        this.emit('lightMode', this.lightMode);
         break;
 
       case 'alarm': {
@@ -3496,10 +3548,22 @@ class DriftTable extends EventTarget {
   // sequence is: if the state shows a pattern parked (status 0, id != 0),
   // toggle play/pause first, then send play and resend it until the state
   // actually shows the pattern drawing.
-  async startPattern(id, { verify = true, tries = 4, perTryMs = 4000 } = {}) {
-    const drawing = () => this.state && this.state.currentId === id && this.state.playState === 1;
-
-    // Un-park a paused table before asking for anything new.
+  // Playing a pattern is not one command, and the two working clients differ
+  // slightly on how to drive it. This takes both:
+  //
+  //   drifted's failure notes: a table paused mid-pattern swallows the first
+  //   play, so un-park it with play/pause before asking for anything new.
+  //
+  //   ha-homedics-drift: send the draw, then wait for the table itself to
+  //   report that id in a *fresh* status packet, and resend once. It matches on
+  //   the id alone, not the status, and never treats local optimism as
+  //   confirmation.
+  //
+  // Waiting 20 s and resending once is deliberately gentler than resending
+  // every few seconds: the ball has to travel to the pattern's first point
+  // before the table reports it, and a queue of duplicate draw commands is its
+  // own problem.
+  async startPattern(id, { verify = true, tries = 2, perTryMs = 20000 } = {}) {
     if (this.state && this.state.playState === 0 && this.state.currentId) {
       this.trace('START', `table parked on ${this.state.currentId}; sending play/pause first`);
       await this.sendControl(P.TOGGLE_PLAY_PAUSE, { label: 'un-pause before play' });
@@ -3512,36 +3576,25 @@ class DriftTable extends EventTarget {
     }
 
     for (let attempt = 1; attempt <= tries; attempt++) {
+      const mark = this.stateSeq;
       await this.sendControl(P.startPattern(id),
-        { label: attempt === 1 ? `start pattern ${id}` : `start pattern ${id} retry ${attempt - 1}` });
+        { label: attempt === 1 ? `start pattern ${id}` : `start pattern ${id}, resending once` });
 
-      // Poll for up to perTryMs. Progress stays frozen while the ball travels
-      // to the pattern's first point, so only the id and status are judged.
-      const deadline = Date.now() + perTryMs;
-      await sleep(400);
-      while (Date.now() < deadline) {
-        if (drawing()) {
-          if (attempt > 1) this.trace('START', `took on attempt ${attempt}`);
-          return true;
-        }
-        await this.send(P.ACK_PACKET).catch(() => {});
-        await sleep(350);
+      // Only a status packet that arrived after the command counts.
+      const took = await this._waitFor(
+        () => this.stateSeq > mark && this.state && this.state.currentId === id,
+        perTryMs).catch(() => false);
+      if (took) {
+        if (attempt > 1) this.trace('START', `took on the resend`);
+        return true;
       }
 
-      // No state frame at all means we cannot tell, which is not the same as
-      // a failure; say so rather than guessing.
-      if (!this.state) {
-        this.trace('START', `no readable state from this table; cannot confirm slot ${id}`);
+      if (this.stateSeq === mark) {
+        this.trace('START', `no status packet from this table; cannot confirm slot ${id}`);
         return 'unverified';
       }
-      this.trace('START', `attempt ${attempt}: state shows id=${this.state.currentId} ` +
-        `status=${this.state.playState}, wanted ${id}`);
-
-      // A parked table can still be holding the old pattern after one play.
-      if (this.state.playState === 0 && this.state.currentId) {
-        await this.sendControl(P.TOGGLE_PLAY_PAUSE, { label: 'un-pause between retries' });
-        await sleep(500);
-      }
+      this.trace('START', `table still reports id=${this.state ? this.state.currentId : '?'} ` +
+        `after ${perTryMs / 1000}s, wanted ${id}`);
     }
     return false;
   }
@@ -3970,6 +4023,9 @@ class DriftTable extends EventTarget {
     this._uploadActive = true;
     try {
       stage = 'after Start, before the first page';
+      // A big drawing needs longer to be written to the SD card after the last
+      // page, so the wait scales with page count (ha-homedics-drift's rule).
+      const storeTimeoutMs = Math.min(60000, 15000 + 100 * pages.length);
       let pending = pages.map((_, i) => i);
       let delay = TIMING.pageDelay * 1000;
       let lastSend = Date.now();
@@ -4004,7 +4060,7 @@ class DriftTable extends EventTarget {
           r => (r.kind === 'uploadComplete' && r.patternId === patternId) ||
                r.kind === 'missingPages' ||
                ((r.kind === 'uploadFailed' || r.kind === 'noStorage') && r.patternId === patternId),
-          15000);
+          storeTimeoutMs);
         checkFailure();
 
         if (result && result.kind === 'uploadComplete') {
@@ -4053,7 +4109,443 @@ class DriftTable extends EventTarget {
 return { TIMING, DriftTable };
 })();
 
+/* ===== src/selftest.js ===== */
+const ST = (() => {
+// One run that exercises everything and produces a single report to paste.
+//
+// Two kinds of check live here:
+//
+//   Offline  -- the encoders are pure functions, so the published byte vectors
+//               from github.com/joshlannin/drifted are checked against the
+//               build actually running on this phone. If these fail, the build
+//               is wrong before any table is involved.
+//
+//   Live     -- a command is sent, then the report waits for a status packet
+//               that arrived *after* it and compares the field that should have
+//               changed. "Sent without error" is not a pass; the table has to
+//               agree.
+//
+// Safety rules this file keeps to:
+//   - never sends 0x14/12 (resets the controller) or 0x15 (firmware update)
+//   - never sends 0x14/16 (parks the ball and blocks later plays)
+//   - never sends a lamp level of 0 (latches the lamp off)
+//   - uploads only into ids from 50000 up, never the HoMedics app's range
+//   - deletes nothing
+//   - puts every setting it changed back at the end
+
+
+// Copied from spec/vectors/protocol.json. Each is the exact frame the real
+// protocol uses, so the build can be checked without a table present.
+const SPEC_VECTORS = [
+  ['confirm_data', '7b04d04f', () => M.CONFIRM_DATA],
+  ['confirm_connection', '7b06500201d4', () => M.confirmConnection(true)],
+  ['current_time', '7b0c12021a09190d2d1e0736',
+    () => M.currentTime(new Date(2026, 9, 25, 13, 45, 30))],
+  ['draw_pattern_50000', '7b07140150c3aa', () => P.startPattern(50000)],
+  ['play_pause', '7b05140397', () => P.TOGGLE_PLAY_PAUSE],
+  ['speed_max', '7b0614064be6', () => P.setSpeedRaw(75)],
+  ['brightness_100', '7b0614076400', () => P.setBrightness(100)],
+  ['random_off', '7b06140a009f', () => P.setRandomMode(false)],
+  ['color_white_store_temp', '7b09140f01ffffffa5', () => P.setColorRgb(255, 255, 255)],
+  ['select_color_temp', '7b0a140d54656d70003c', () => P.setColorToken('Temp')],
+  ['light_fixed_full', '7b0a11040000000064fe',
+    () => P.setLightMode({ shifting: false, shiftSeconds: 0, breathing: false, level: 100 })],
+  ['start_upload_50000_2_pages', '7b0b130150c302000000af', () => P.uploadBegin(50000, 2)],
+  ['end_upload_50000_2_pages', '7b0b130250c302000000b0', () => P.uploadEnd(50000, 2)],
+  ['delete_50000', '7b0813030150c3ad', () => P.deletePattern(50000)],
+];
+
+// Table frames whose meaning must be read correctly, with what they mean.
+const DECODE_VECTORS = [
+  ['waiting_for_confirm', '7b055001d1', 'waitingForConnection'],
+  ['asks_for_time', '7b053202b4', 'requestsTime'],
+  ['init_complete', '7b054f01d0', 'initComplete'],
+  ['upload_started', '7b07b40250c34b', 'uploadStarted'],
+  ['upload_missing_none', '7b06b4010036', 'uploadMissingPages'],
+  ['upload_stored', '7b07b40350c34c', 'uploadComplete'],
+  ['upload_failed', '7b07b40550c34e', 'uploadFailed'],
+  ['alarm_fatal_10_13', '7b0a3701020a000d00d6', 'alarm'],
+];
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const hex = f => Array.from(f).map(b => b.toString(16).padStart(2, '0')).join('');
+
+class SelfTest {
+  constructor(table, { onLine = null } = {}) {
+    this.table = table;
+    this.onLine = onLine;
+    this.lines = [];
+    this.results = [];
+    this.cancelled = false;
+    this.buildId = null;
+  }
+
+  cancel() { this.cancelled = true; }
+
+  say(text = '') {
+    this.lines.push(text);
+    if (this.onLine) this.onLine(text, this.lines.length);
+  }
+
+  record(name, ok, detail = '') {
+    this.results.push({ name, ok, detail });
+    const mark = ok === true ? 'PASS' : ok === false ? 'FAIL' : 'SKIP';
+    this.say(`  ${mark}  ${name}${detail ? `  --  ${detail}` : ''}`);
+  }
+
+  get report() { return this.lines.join('\n'); }
+
+  // Wait for a status packet that arrived after `mark`, then test it.
+  async awaitState(mark, test, ms = 4000) {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      if (this.table.stateSeq > mark && this.table.state && test(this.table.state)) return true;
+      await sleep(120);
+    }
+    return false;
+  }
+
+  async freshState(mark, ms = 4000) {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      if (this.table.stateSeq > mark) return this.table.state;
+      await sleep(120);
+    }
+    return null;
+  }
+
+  // A live field check: send, wait for a fresh report, compare one field.
+  async fieldCheck(name, send, read, want, { ms = 4000, show = v => String(v) } = {}) {
+    if (this.cancelled) { this.record(name, null, 'cancelled'); return false; }
+    const mark = this.table.stateSeq;
+    try { await send(); }
+    catch (e) { this.record(name, false, `command refused: ${e.message}`); return false; }
+    const got = await this.awaitState(mark, s => read(s) === want, ms);
+    if (got) { this.record(name, true, `table reports ${show(want)}`); return true; }
+    const s = this.table.state;
+    const seen = s ? show(read(s)) : 'no status packet at all';
+    this.record(name, false, `wanted ${show(want)}, table reports ${seen}`);
+    return false;
+  }
+
+  // ------------------------------------------------------------- sections
+
+  sectionHeader() {
+    const t = this.table;
+    this.say('================================================================');
+    this.say('DRIFT STUDIO - FULL TEST REPORT');
+    this.say('================================================================');
+    this.say(`when          ${new Date().toISOString()}`);
+    this.say(`build         ${this.buildId || t.buildId || '(unknown)'}`);
+    this.say(`page          ${typeof location !== 'undefined' ? location.href : 'n/a'}`);
+    this.say(`browser       ${typeof navigator !== 'undefined' ? navigator.userAgent : 'n/a'}`);
+    this.say(`connected     ${t.connected ? 'yes' : 'no'}`);
+    this.say(`device        ${t.device && t.device.name ? t.device.name : '(none)'}`);
+    this.say(`write chunk   ${t.writeChunkSize} bytes, withResponse=${t.writeWithResponse}`);
+    this.say('');
+  }
+
+  // Does this build put the right bytes on the wire? No table needed.
+  offlineChecks() {
+    this.say('--- 1. does this build encode the protocol correctly? ---');
+    this.say('    (published byte vectors from joshlannin/drifted)');
+    let pass = 0;
+    for (const [name, want, build] of SPEC_VECTORS) {
+      let got;
+      try { got = hex(build()); }
+      catch (e) { this.record(`encode ${name}`, false, `threw: ${e.message}`); continue; }
+      const ok = got === want;
+      if (ok) pass++;
+      this.record(`encode ${name}`, ok, ok ? got : `want ${want}, got ${got}`);
+    }
+    for (const [name, frame, kind] of DECODE_VECTORS) {
+      const f = new Uint8Array(frame.match(/../g).map(h => parseInt(h, 16)));
+      const okSum = P.verifyChecksum(f);
+      const m = M.classify(f);
+      const ok = okSum && m && m.kind === kind;
+      if (ok) pass++;
+      this.record(`decode ${name}`, ok,
+        ok ? M.describe(m) : `checksum=${okSum} kind=${m ? m.kind : 'none'} wanted ${kind}`);
+    }
+    this.say(`    ${pass} of ${SPEC_VECTORS.length + DECODE_VECTORS.length} vectors matched`);
+    this.say('');
+  }
+
+  // What did the handshake actually produce?
+  handshakeChecks() {
+    const t = this.table;
+    this.say('--- 2. handshake and what the table told us ---');
+    this.record('notifications subscribed', Boolean(t.connected));
+    this.record('init complete received', Boolean(t.initComplete),
+      t.initComplete ? '' : 'the table never sent 0x4F/1');
+    this.record('status packets arriving', t.stateSeq > 0, `${t.stateSeq} so far`);
+    this.record('stored pattern list received', Array.isArray(t.patternIds) && t.patternIds.length > 0,
+      Array.isArray(t.patternIds) ? `${t.patternIds.length} ids: ${t.patternIds.join(', ')}` : 'none');
+    const lists = t.playlists || [];
+    this.record('playlists received', lists.length > 0,
+      lists.length ? lists.map(l => `${l.name}[${l.ids.join(',')}]`).join('  ') : 'none');
+    this.record('palette received', (t.palette || []).length > 0,
+      (t.palette || []).map(c => `${c.token}=${c.color}`).join(' '));
+
+    // Playlist entries pointing at ids the table does not hold are the
+    // documented cause of a latching fault and of playback stopping.
+    const have = new Set(t.patternIds || []);
+    const stale = [];
+    for (const l of lists) for (const id of l.ids) if (!have.has(id)) stale.push(`${l.name}->${id}`);
+    this.record('no playlist points at a missing pattern', stale.length === 0,
+      stale.length ? `stale: ${stale.join(', ')} (this raises fault 10 when its turn comes)` : '');
+
+    this.say('');
+    this.say('--- 3. decoded table state ---');
+    const s = t.state;
+    if (!s) { this.say('    no status packet decoded yet.'); this.say(''); return; }
+    const rows = [
+      ['firmware', `${s.firmware || '?'} / ${s.driverVersion || '?'}`],
+      ['current pattern', s.currentId],
+      ['status', `${s.playState} (${s.runState})`],
+      ['progress', `${s.progressPct}%`],
+      ['lamp level', `${s.brightness}%`],
+      ['colour', `${s.color} (name "${s.colorToken}")`],
+      ['speed', `raw ${s.speedRaw} (~${s.speedPct}%)`],
+      ['current playlist', s.playlistId ? `"${s.playlistId}"` : '(none)'],
+      ['random', s.random], ['loop', s.loop], ['sleep', s.sleep],
+      ['breathing', s.breathing], ['shifting', s.shifting],
+      ['shift seconds', s.shiftSeconds], ['powerOn flag', s.poweredOn],
+    ];
+    for (const [k, v] of rows) this.say(`    ${String(k).padEnd(18)}${v}`);
+    this.say('');
+    this.record('loop is on, so the table carries on by itself', s.loop === true,
+      s.loop ? '' : 'with loop off the table stops after each pattern');
+    this.record('random is off, so your patterns are not interleaved', s.random === false,
+      s.random ? 'the table will slip its own stock patterns in' : '');
+    this.say('');
+  }
+
+  alarmChecks() {
+    this.say('--- 4. faults ---');
+    const a = this.table.lastAlarm;
+    if (!a) { this.record('no fault reported', true); this.say(''); return; }
+    const ago = Math.round((Date.now() - a.at) / 1000);
+    this.record('no fault reported', false,
+      `${a.severity}: ${a.text} (${ago}s ago)`);
+    if (a.fatal) {
+      this.say('    A fault in this range latches: nothing a client sends clears it,');
+      this.say('    and the table will not play until it is cleared. Unplug the table,');
+      this.say('    plug it back in, then reconnect and run this again.');
+    }
+    this.say('');
+  }
+
+  async liveChecks() {
+    const t = this.table;
+    this.say('--- 5. does the table obey each command? ---');
+    if (!t.connected) { this.say('    not connected; skipped.'); this.say(''); return; }
+    const before = t.state ? { ...t.state } : null;
+
+    // Speed: two distinct values, read back from the status packet.
+    await this.fieldCheck('speed set to 40%', () => t.setSpeedPercent(40), s => s.speedRaw,
+      P.speedPercentToRaw(40), { show: v => `raw ${v}` });
+    await sleep(500);
+    await this.fieldCheck('speed set to 70%', () => t.setSpeedPercent(70), s => s.speedRaw,
+      P.speedPercentToRaw(70), { show: v => `raw ${v}` });
+    await sleep(500);
+
+    // Lamp: never 0, which would latch it off.
+    await this.fieldCheck('lamp level set to 40', () => t.setBrightness(40), s => s.brightness, 40,
+      { show: v => `${v}%` });
+    await sleep(500);
+    await this.fieldCheck('lamp level set to 90', () => t.setBrightness(90), s => s.brightness, 90,
+      { show: v => `${v}%` });
+    await sleep(500);
+
+    // Colour: the full four-packet recipe, then read the rgb back.
+    await this.fieldCheck('colour set to red',
+      () => t.setColorRgb(255, 0, 0), s => s.color, '#ff0000');
+    await sleep(800);
+    await this.fieldCheck('colour set to blue',
+      () => t.setColorRgb(0, 0, 255), s => s.color, '#0000ff');
+    await sleep(800);
+
+    // Flags, which are the usual reason playback stops.
+    await this.fieldCheck('random mode off', () => t.setRandomMode(false), s => s.random, false);
+    await sleep(400);
+    await this.fieldCheck('loop mode on', () => t.setLoopMode(true), s => s.loop, true);
+    await sleep(400);
+
+    // Transport. Play/pause flips status, so test whichever way it is now.
+    const wasDrawing = t.state && t.state.playState === 1;
+    await this.fieldCheck(`play/pause (was ${wasDrawing ? 'drawing' : 'stopped'})`,
+      () => t.togglePlayPause(), s => s.playState === 1, !wasDrawing,
+      { show: v => (v ? 'drawing' : 'stopped') });
+    await sleep(900);
+    // Put it back the way it was.
+    const nowDrawing = t.state && t.state.playState === 1;
+    if (nowDrawing !== wasDrawing) {
+      await t.togglePlayPause().catch(() => {});
+      await sleep(700);
+    }
+
+    // Playing a stored pattern, verified by the table reporting that id.
+    const ids = (t.patternIds || []).filter(id => id > 0);
+    if (!ids.length) this.record('play a stored pattern', null, 'the table lists no patterns');
+    else {
+      const target = ids.find(id => !t.state || id !== t.state.currentId) || ids[0];
+      this.say(`    asking for pattern ${target} (up to 20s; the ball has to travel there)`);
+      let res;
+      try { res = await t.startPattern(target); }
+      catch (e) { res = e.message; }
+      this.record(`play stored pattern ${target}`, res === true,
+        res === true ? `table reports id ${target}`
+          : res === 'unverified' ? 'no status packet, so this is unknown'
+          : `table still reports id ${t.state ? t.state.currentId : '?'}`);
+      await sleep(600);
+    }
+
+    // Restore what we changed.
+    if (before) {
+      this.say('    putting speed, lamp, colour and flags back...');
+      try {
+        await t.setSpeedPercent(before.speedPct ?? 50);
+        await sleep(300);
+        if (before.brightness > 0) { await t.setBrightness(before.brightness); await sleep(300); }
+        if (before.rgb) {
+          await t.setColorRgb(before.rgb.r, before.rgb.g, before.rgb.b);
+          await sleep(500);
+        }
+        await t.setRandomMode(Boolean(before.random));
+        await sleep(300);
+        await t.setLoopMode(Boolean(before.loop));
+      } catch (e) { this.say(`    could not restore everything: ${e.message}`); }
+    }
+    this.say('');
+  }
+
+  async uploadCheck({ slot = 50000 } = {}) {
+    const t = this.table;
+    this.say('--- 6. upload ---');
+    if (!t.connected) { this.say('    not connected; skipped.'); this.say(''); return; }
+    if (t.state && t.state.currentId === slot && t.state.playState === 1) {
+      this.record(`upload into slot ${slot}`, null, 'that slot is drawing right now');
+      this.say('');
+      return;
+    }
+    // A small circle: two pages, which is what the published upload exchange
+    // uses, so a failure here is directly comparable to it.
+    const points = [];
+    for (let i = 0; i < 41; i++) points.push([(i * 9000) % 360000, 50000]);
+    this.say(`    sending a 41-point circle to slot ${slot} (2 pages)`);
+    const t0 = Date.now();
+    try {
+      const res = await t.upload(slot, points);
+      this.record(`upload into slot ${slot}`, Boolean(res && res.verified),
+        res && res.verified
+          ? `stored, confirmed by the table in ${res.seconds.toFixed(1)}s ` +
+            `(longest gap between pages ${res.longestGapSeconds.toFixed(1)}s)`
+          : 'finished without the table confirming it');
+      if (res && res.verified) {
+        const listed = (t.patternIds || []).includes(slot);
+        this.record(`slot ${slot} now in the table's pattern list`, listed,
+          listed ? '' : 'the table confirmed the store but does not list it');
+      }
+    } catch (e) {
+      this.record(`upload into slot ${slot}`, false,
+        `${e.message} (after ${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+    }
+    this.say('');
+  }
+
+  async playlistCheck({ name = 'selftest' } = {}) {
+    const t = this.table;
+    this.say('--- 7. playlists ---');
+    if (!t.connected) { this.say('    not connected; skipped.'); this.say(''); return; }
+    const ids = (t.patternIds || []).filter(id => id > 0).slice(0, P.PLAYLIST_MAX_IDS);
+    if (!ids.length) { this.record('write a playlist', null, 'no stored patterns to put in one'); this.say(''); return; }
+    try {
+      await t.createPlaylist(name, ids);
+      const listed = (t.playlistNames || []).includes(name);
+      this.record(`playlist "${name}" written and listed back`, listed,
+        listed ? `holds ${ids.join(', ')}` : 'the table did not list it afterwards');
+      if (listed) {
+        const mark = t.stateSeq;
+        await t.startPlaylist(name);
+        const ok = await this.awaitState(mark, s => s.playlistId === name, 6000);
+        this.record(`playlist "${name}" became the current one`, ok,
+          ok ? '' : `table reports "${t.state ? t.state.playlistId : '?'}"`);
+      }
+    } catch (e) {
+      this.record(`playlist "${name}"`, false, e.message);
+    }
+    this.say('');
+  }
+
+  linkStats() {
+    const t = this.table;
+    this.say('--- 8. link statistics ---');
+    this.say(`    frames in              ${t.rxCounter}`);
+    this.say(`    frames out             ${t.txCounter}`);
+    this.say(`    status packets         ${t.stateSeq}`);
+    const r = t.reader || {};
+    this.say(`    checksum failures      ${r.checksumFailures ?? 'n/a'}`);
+    this.say(`    bytes dropped          ${r.droppedBytes ?? 'n/a'}`);
+    this.say(`    upload replies seen    ${(t.uploadReplies || []).length}`);
+    const kinds = {};
+    for (const e of t.log || []) {
+      const m = /^(\w+)/.exec(e.message || '');
+      if (e.kind === 'RX' && m) kinds[m[1]] = (kinds[m[1]] || 0) + (e.repeat || 1);
+    }
+    const seen = Object.entries(kinds).sort((a, b) => b[1] - a[1])
+      .map(([k, n]) => `${k}x${n}`).join(' ');
+    if (seen) this.say(`    message kinds seen     ${seen}`);
+    this.say('');
+  }
+
+  tail(limit = 400) {
+    this.say(`--- 9. last ${limit} log lines ---`);
+    for (const e of (this.table.log || []).slice(-limit)) {
+      const ts = new Date(e.t).toLocaleTimeString([], { hour12: false });
+      this.say(`${ts} ${String(e.kind).padEnd(8)} ${e.message}${e.repeat > 1 ? ` (x${e.repeat})` : ''}`);
+    }
+    this.say('');
+  }
+
+  summary() {
+    const pass = this.results.filter(r => r.ok === true).length;
+    const fail = this.results.filter(r => r.ok === false).length;
+    const skip = this.results.filter(r => r.ok === null).length;
+    const failures = this.results.filter(r => r.ok === false);
+    this.say('================================================================');
+    this.say(`SUMMARY: ${pass} passed, ${fail} failed, ${skip} skipped`);
+    if (failures.length) {
+      this.say('');
+      this.say('what failed:');
+      for (const f of failures) this.say(`  - ${f.name}${f.detail ? `  --  ${f.detail}` : ''}`);
+    }
+    this.say('================================================================');
+    return { pass, fail, skip };
+  }
+
+  // Everything, in an order that puts the cheap checks first so a report is
+  // useful even if the run is stopped early.
+  async runAll({ upload = true, playlist = true, logLines = 400 } = {}) {
+    this.sectionHeader();
+    this.offlineChecks();
+    this.handshakeChecks();
+    this.alarmChecks();
+    await this.liveChecks();
+    if (upload && !this.cancelled) await this.uploadCheck();
+    if (playlist && !this.cancelled) await this.playlistCheck();
+    this.linkStats();
+    this.tail(logLines);
+    if (this.cancelled) this.say('*** the run was stopped early ***');
+    return this.summary();
+  }
+}
+
+return { SPEC_VECTORS, DECODE_VECTORS, SelfTest };
+})();
+
 const { DriftTable, TIMING } = BLE;
+const { SelfTest } = ST;
 // Drift Studio - UI controller.
 
 
@@ -4061,7 +4553,8 @@ const { DriftTable, TIMING } = BLE;
 
 
 
-const BUILD = '20261207-0017';
+
+const BUILD = '20261207-0018';
 const $ = sel => document.querySelector(sel);
 const $$ = sel => Array.from(document.querySelectorAll(sel));
 const fmt = n => n.toLocaleString();
@@ -5276,6 +5769,104 @@ $('#btnDiag').addEventListener('click', async () => {
     $('#btnDiag').disabled = false;
   }
 });
+// ------------------------------------------------------------- test everything
+
+let runningTest = null;
+
+$('#swTestUpload').addEventListener('click', e => e.currentTarget.classList.toggle('on'));
+$('#swTestList').addEventListener('click', e => e.currentTarget.classList.toggle('on'));
+
+$('#btnTestAll').addEventListener('click', async () => {
+  if (runningTest) return;
+  if (!table.connected) { toast('Connect to the table first', true); return; }
+
+  const out = $('#testOut');
+  const prog = $('#testProgress');
+  out.classList.remove('hidden');
+  prog.classList.remove('hidden');
+  $('#testActions').classList.add('hidden');
+  $('#btnTestStop').classList.remove('hidden');
+  $('#btnTestAll').disabled = true;
+  out.textContent = '';
+
+  // Painting every line as it arrives is too slow for a long report, so the
+  // view is repainted on a timer while the run writes into the buffer.
+  let dirty = false;
+  const paint = () => {
+    if (!dirty) return;
+    dirty = false;
+    out.textContent = runningTest.lines.join('\n');
+    out.scrollTop = out.scrollHeight;
+  };
+  const painter = setInterval(paint, 250);
+
+  const test = new SelfTest(table, {
+    onLine: (_line, n) => {
+      dirty = true;
+      prog.textContent = `${n} lines written${test.results.length ? ` · ${test.results.filter(r => r.ok === true).length} passed, ${test.results.filter(r => r.ok === false).length} failed` : ''}`;
+    },
+  });
+  test.buildId = BUILD;
+  runningTest = test;
+
+  let totals = null;
+  try {
+    totals = await test.runAll({
+      upload: $('#swTestUpload').classList.contains('on'),
+      playlist: $('#swTestList').classList.contains('on'),
+    });
+  } catch (e) {
+    test.say('');
+    test.say(`*** the run stopped with an error: ${e.message} ***`);
+    test.say(e.stack || '');
+  } finally {
+    clearInterval(painter);
+    dirty = true; paint();
+    $('#btnTestAll').disabled = false;
+    $('#btnTestStop').classList.add('hidden');
+    $('#testActions').classList.remove('hidden');
+    runningTest = null;
+  }
+
+  if (totals) {
+    prog.textContent = `Done: ${totals.pass} passed, ${totals.fail} failed, ${totals.skip} skipped.`;
+    toast(totals.fail ? `${totals.fail} checks failed - copy the report` : 'Everything passed');
+  } else {
+    prog.textContent = 'The run stopped early. Copy the report anyway.';
+  }
+});
+
+$('#btnTestStop').addEventListener('click', () => {
+  if (runningTest) { runningTest.cancel(); toast('Stopping after this step'); }
+});
+
+$('#btnCopyTest').addEventListener('click', async () => {
+  const text = $('#testOut').textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(`Report copied (${text.split('\n').length} lines)`);
+  } catch {
+    // Clipboard access is refused in some contexts, so fall back to selecting
+    // the text, which leaves the user one long-press from copying it.
+    const r = document.createRange();
+    r.selectNodeContents($('#testOut'));
+    const sel = getSelection();
+    sel.removeAllRanges(); sel.addRange(r);
+    toast('Could not copy automatically - the report is selected, copy it by hand', true);
+  }
+});
+
+$('#btnSaveTest').addEventListener('click', () => {
+  const text = $('#testOut').textContent;
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+  a.download = `drift-test-${stamp}.txt`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  toast('Saved');
+});
+
 $('#btnCopyDiag').addEventListener('click', async () => {
   const full = diagText + '\n\n--- log ---\n' +
     table.log.slice(-200).map(e => `${e.kind} ${e.message}${e.repeat > 1 ? ` (x${e.repeat})` : ''}`).join('\n');

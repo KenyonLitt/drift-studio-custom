@@ -69,25 +69,57 @@ saved and reused.
 
 ## How it works
 
-### Ported from the reference client, not guessed
-The session layer, command set, frame parser, upload sequence and wire
-conversion here are ports of `DriftedKit` from
-[joshlannin/drifted](https://github.com/joshlannin/drifted), a client known to
-drive this firmware. `verify/driftedparity.mjs` asserts this client against that
-project's own golden byte vectors, copied from its check suite. Where the two
-disagree, this client is what is wrong.
+### Ported from the working clients, not guessed
+The session layer, command set, frame parser, upload sequence, playback logic
+and wire conversion are ports from two independent clients that drive this
+firmware:
 
-Earlier versions of this app reimplemented the protocol from a Python client and
-from notes, and the differences were not cosmetic. Four of them stopped the table
-working at all:
+- **[joshlannin/drifted](https://github.com/joshlannin/drifted)** (Swift) --
+  the protocol, the reply policy, the upload handshake and the integer wire
+  conversion. Its `spec/vectors/protocol.json` holds byte-exact examples of real
+  frames and three full exchanges.
+- **[afcragg78/ha-homedics-drift](https://github.com/afcragg78/ha-homedics-drift)**
+  (Python, Home Assistant) -- the playback confirmation rule, the store-confirm
+  timeout that scales with page count, the lamp-level model, and the `0x31/4`
+  light-mode echo.
+
+Two tests hold this client to them, and neither contains an opinion of mine:
+
+- `verify/specvectors.mjs` replays `protocol.json`: all 16 host frames must be
+  reproduced byte for byte, all 11 table frames must decode to the values the
+  spec states, and all three exchanges must get, from this client's reply
+  policy, the reply the spec shows.
+- `verify/driftedparity.mjs` asserts the golden vectors from DriftedKit's own
+  check suite.
+
+The app carries the same vectors and checks them on the phone it is running on,
+as section 1 of its own test report. If those fail, the build is wrong before a
+table is involved.
+
+Earlier versions reimplemented the protocol from a Python client and from notes.
+The differences were not cosmetic; five of them stopped the table working:
 
 | What this client used to do | What the table needs |
 |---|---|
 | Answer every message with one acknowledgement, on a 1.2 s timer, and send none at all during an upload | Reply to each message at once, with the reply **that message** asks for. Going quiet makes the table resend four times and restart the handshake. |
 | Ignore the table's time request (`0x32/2`) | Answer it with `0x12/2`. Acknowledging it instead leaves the table asking forever. |
-| Re-send the connection confirm every 2.6 s, and several times per refresh, to "nudge" state out of the table | Send it once. There is no query command: that confirm is what makes the table dump its patterns, playlists, palette and state, so re-sending it restarts the whole handshake underneath whatever else is happening. |
+| Re-send the connection confirm every 2.6 s, and several times per refresh, to "nudge" state out of the table | Send it once. There is no query command: that confirm is what makes the table dump its patterns, playlists, palette and state, so re-sending it restarts the handshake underneath whatever else is happening. |
 | Branch on the raw command byte, so `0x34` and `0xB4` looked like different commands, and reject any frame whose checksum was computed with the ack bit cleared | Strip the ack bit and keep it as a flag; accept the checksum either way, as the HoMedics app does. |
+| Round `millidegrees / 6`, then reduce the result modulo one turn | Integer-divide. Rounding turns 359999 into 60000, which is out of range, and reducing that sends a rim point to angle 0 -- a seam instead of the edge of the disc. |
 
+### Test everything, in the app
+The Settings tab has a **Run every test** button. One run writes a single report:
+the published byte vectors checked against the running build, what the table said
+during the handshake, the fully decoded status frame, any latched fault, every
+command sent one at a time with the table's own status as the verdict, an upload
+into slot 50000, a playlist written and selected, link statistics and the frame
+log. It restores the speed, lamp, colour and flags it changed, uploads only to
+ids from 50000 up, and deletes nothing.
+
+A live check passes only when a status packet that arrived **after** the command
+shows the field changed. "Sent without an error" is not a pass.
+
+### Transport
 ### Transport
 ### The angle lane
 Each point on the wire is two u16: theta as `millidegrees / 6`, and radius as `rho x 50000`.
@@ -187,7 +219,8 @@ verify/                    test suite (see below)
 ## Tests
 
 ```bash
-node verify/driftedparity.mjs # golden byte vectors copied from the reference client
+node verify/specvectors.mjs   # replays spec/vectors/protocol.json: frames, decodes, exchanges
+node verify/driftedparity.mjs # golden byte vectors from DriftedKit's own check suite
 node verify/compare.mjs      # frame encoders vs the Python client + captured packets
 node verify/realframes.mjs   # decoders against frames captured from a real ST-400
 node verify/convcheck.mjs    # conversion: parity with Python, plus the firmware's invariants
