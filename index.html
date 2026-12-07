@@ -530,6 +530,16 @@ nav button.on{color:var(--sand)}
         <label class="fld"><span>Free slot for the upload sweep</span>
           <input type="number" id="sweepSlot" min="1" max="600" value="40"></label>
         <button class="btn full" id="btnSweepUpload">Upload encoding</button>
+        <div class="gap"></div>
+        <div class="note warn">Exploratory: walks the unused subtypes of the <code>0x14</code>
+        control family &mdash; the one family your table demonstrably obeys &mdash; and reports
+        what each one disturbs. It will move the table and may change settings. It stays inside
+        that one family; it does not sweep arbitrary command bytes.</div>
+        <div class="toggle">
+          <div><b>I understand, enable it</b><div class="tiny">Required before the scan runs</div></div>
+          <button class="sw" id="swProbeOk"></button>
+        </div>
+        <button class="btn full" id="btnProbeSubtypes">Scan 0x14 subtypes</button>
         <div id="sweepOut" class="log mono hidden" style="margin-top:12px;max-height:300px"></div>
         <button class="btn ghost full hidden" id="btnCopySweep" style="margin-top:8px">Copy result</button>
         <div class="row between tiny" style="margin-top:12px">
@@ -2368,6 +2378,8 @@ class DriftTable extends EventTarget {
     this.playlistNames = [];
     this.palette = null;
     this._probeFrames = null;
+    // Latest raw frame per status command+subtype, for byte-level diffing.
+    this._lastStatus = new Map();
     this.uploadStatusEvents = [];
     this.log = [];
     this.gatingProductive = null;
@@ -2660,6 +2672,13 @@ class DriftTable extends EventTarget {
     this.lastRxAt = Date.now();
     const cmd = P.getCommand(frame);
 
+    // Keep the newest frame of each status kind so a probe can diff them. The
+    // decoded fields turned out to be static on this firmware, so byte-level
+    // comparison of the whole frame is the only trustworthy signal.
+    if ([0x30, 0x31, 0x32, 0x33, 0x35, 0x36, 0x37].includes(cmd) && frame.length >= 5) {
+      this._lastStatus.set(`${P.hex2(cmd)}${P.hex2(frame[3])}`, P.toHex(frame));
+    }
+
     const uploadRelevant = cmd === P.CMD.UPLOAD || cmd === 0x34 || cmd === 0xb4 || cmd === 0xb0;
     if ((this.verbose || uploadRelevant) && cmd !== P.CMD.HEARTBEAT) {
       this.trace('RX', `${P.commandName(frame)} ${P.toHex(frame)}`);
@@ -2893,6 +2912,48 @@ class DriftTable extends EventTarget {
     this._wakeLock = null;
   }
 
+  // -------------------------------------------------------------- change detection
+
+  statusSnapshot() { return new Map(this._lastStatus); }
+
+  // Offsets that move on their own and must not count as a response.
+  _volatileOffsets(key, hex) {
+    const skip = new Set([hex.length / 2 - 1]);           // checksum
+    if (key.startsWith('35')) {
+      const frame = P.fromHex(hex);
+      const payload = frame.subarray(5, frame.length - 1);
+      for (let i = 0; i + 5 < payload.length; i++) {
+        if (payload[i] === 0x41 && payload[i + 1] === 0x5f && payload[i + 4] === 0x5f) {
+          skip.add(5 + i - 10); skip.add(5 + i - 9);       // progress counter
+          break;
+        }
+      }
+      skip.add(8);                                         // name-marker byte varies
+    }
+    return skip;
+  }
+
+  // What changed in the table's own status frames since a snapshot.
+  diffSince(before) {
+    const out = [];
+    for (const [key, after] of this._lastStatus) {
+      const prev = before.get(key);
+      if (!prev) { out.push({ key, note: 'new frame kind', after }); continue; }
+      if (prev === after) continue;
+      if (prev.length !== after.length) { out.push({ key, note: `length ${prev.length / 2}->${after.length / 2}` }); continue; }
+      const skip = this._volatileOffsets(key, after);
+      const bytes = [];
+      for (let i = 0; i < after.length; i += 2) {
+        const off = i / 2;
+        if (skip.has(off)) continue;
+        const a = prev.substr(i, 2), b = after.substr(i, 2);
+        if (a !== b) bytes.push(`[${off}] ${a}->${b}`);
+      }
+      if (bytes.length) out.push({ key, note: bytes.join(' ') });
+    }
+    return out;
+  }
+
   // -------------------------------------------------------------- sweeps
 
   async _settleAck(ms) {
@@ -2905,85 +2966,101 @@ class DriftTable extends EventTarget {
 
   // Try each candidate encoding and keep the one the table visibly obeys.
   // Only encodings built from command ids this protocol already uses are sent.
-  async sweepBrightness({ onProgress = null } = {}) {
+  // Try each candidate encoding and keep whichever one the table reacts to.
+  // Judged by diffing the table's own status frames, because the decoded
+  // colour and brightness fields are static on this firmware.
+  async _sweep(label, candidates, build, { onProgress = null, settleMs = 2600 } = {}) {
     if (!this.connected) throw new Error('not connected');
     const lines = [];
     const say = t => { lines.push(t); onProgress?.(t, lines); };
 
-    await this.refreshState({ waitSeconds: 2 });
-    const original = this.state?.brightness;
-    if (typeof original !== 'number') {
-      say('Cannot sweep: this table is not reporting a brightness value.');
-      return { lines: lines.join('\n'), winner: null };
-    }
-    say(`Brightness sweep. Table currently reports ${original}.`);
+    await this._settleAck(1500);
+    say(`${label} sweep. Watching every status frame the table sends for any change.`);
+    say('');
 
     let winner = null;
-    for (const variant of P.BRIGHTNESS_VARIANTS) {
-      const target = (this.state?.brightness ?? 60) > 50 ? 20 : 90;
+    for (const variant of candidates) {
+      const before = this.statusSnapshot();
+      let frame;
+      try { frame = build(variant); } catch (e) { say(`  ${variant.id}: cannot build (${e.message})`); continue; }
       try {
-        await this.sendControl(variant.build(target), { retries: 1, label: `sweep ${variant.id}` });
+        await this.sendControl(frame, { retries: 1, label: `sweep ${variant.id}` });
       } catch (e) { say(`  ${variant.id}: send failed (${e.message})`); continue; }
-      await this._settleAck(2200);
-      const now = this.state?.brightness;
-      if (now === target) {
-        say(`  ${variant.id}: WORKS -> ${now}   (${variant.note})`);
-        winner = variant.id;
-        break;
+      await this._settleAck(settleMs);
+      const diff = this.diffSince(before);
+      if (diff.length) {
+        say(`  ${variant.id}: REACTION  ${P.toHex(frame)}`);
+        for (const d of diff) say(`      ${d.key}: ${d.note}`);
+        say(`      (${variant.note})`);
+        if (!winner) winner = variant.id;
+      } else {
+        say(`  ${variant.id}: nothing changed`);
       }
-      say(`  ${variant.id}: no effect (still ${now})`);
     }
 
-    if (winner) {
-      this.brightnessVariant = winner;
-      await this.setBrightness(original).catch(() => {});
-      say(`\nAdopted "${winner}" for brightness.`);
-    } else {
-      say('\nNo candidate changed the brightness this table reports.');
-    }
+    say('');
+    say(winner ? `First reaction came from "${winner}".`
+               : 'No candidate produced any change in the table\'s status frames.');
     return { lines: lines.join('\n'), winner };
   }
 
+  async sweepBrightness({ onProgress = null } = {}) {
+    const target = 20;
+    const res = await this._sweep('Brightness', P.BRIGHTNESS_VARIANTS, v => v.build(target), { onProgress });
+    if (res.winner) { this.brightnessVariant = res.winner; }
+    return res;
+  }
+
   async sweepColour({ onProgress = null } = {}) {
+    const palette = this.palette || [];
+    const target = (palette.find(c => c.token === 'blue') || { token: 'blue' }).token;
+    const idx = palette.findIndex(c => c.token === target);
+    const res = await this._sweep('Colour', P.COLOR_VARIANTS,
+      v => v.build(target, idx < 0 ? 3 : idx), { onProgress });
+    if (res.winner) { this.colorVariant = res.winner; }
+    return res;
+  }
+
+  // Walk the 0x14 control family, which is the one this table demonstrably
+  // obeys, and report what each subtype disturbs. Exploratory: subtypes that
+  // are not already understood are only sent when the caller opts in.
+  async probeControlSubtypes({ onProgress = null, value = 0x14, includeUnknown = false } = {}) {
     if (!this.connected) throw new Error('not connected');
     const lines = [];
     const say = t => { lines.push(t); onProgress?.(t, lines); };
 
-    await this.refreshState({ waitSeconds: 2 });
-    const original = this.state?.colorToken;
-    const palette = this.palette || [];
-    if (!original) {
-      say('Cannot sweep: this table is not reporting a colour token.');
-      return { lines: lines.join('\n'), winner: null };
+    const known = {
+      0x01: 'start pattern', 0x03: 'play/pause', 0x04: 'next', 0x06: 'speed',
+      0x08: 'rgb colour', 0x0a: 'shuffle', 0x0b: 'pause-between / draw', 0x0d: 'colour token',
+    };
+    const subtypes = [];
+    for (let i = 0x00; i <= 0x12; i++) {
+      if (known[i]) continue;
+      subtypes.push(i);
     }
-    const target = palette.find(c => c.token !== original) || { token: 'red' };
-    const targetIdx = palette.findIndex(c => c.token === target.token);
-    say(`Colour sweep. Table currently reports "${original}", trying "${target.token}".`);
 
-    let winner = null;
-    for (const variant of P.COLOR_VARIANTS) {
-      try {
-        await this.sendControl(variant.build(target.token, targetIdx < 0 ? 1 : targetIdx),
-          { retries: 1, label: `sweep ${variant.id}` });
-      } catch (e) { say(`  ${variant.id}: send failed (${e.message})`); continue; }
-      await this._settleAck(2200);
-      const now = this.state?.colorToken;
-      if (now && now !== original) {
-        say(`  ${variant.id}: WORKS -> "${now}"   (${variant.note})`);
-        winner = variant.id;
-        break;
+    say(`Scanning 0x14 subtypes with value 0x${P.hex2(value)}.`);
+    say('Known subtypes are skipped. This moves the table.');
+    say('');
+    if (!includeUnknown) { say('(not enabled)'); return { lines: lines.join('\n'), winner: null }; }
+
+    for (const sub of subtypes) {
+      const before = this.statusSnapshot();
+      const frame = P.wrapCommand(0x14, P.hex2(sub) + P.hex2(value));
+      try { await this.sendControl(frame, { retries: 1, label: `probe 14/${P.hex2(sub)}` }); }
+      catch (e) { say(`  0x${P.hex2(sub)}: send failed (${e.message})`); continue; }
+      await this._settleAck(2400);
+      const diff = this.diffSince(before);
+      if (diff.length) {
+        say(`  0x${P.hex2(sub)}: REACTION  ${P.toHex(frame)}`);
+        for (const d of diff) say(`      ${d.key}: ${d.note}`);
+      } else {
+        say(`  0x${P.hex2(sub)}: nothing`);
       }
-      say(`  ${variant.id}: no effect (still "${now}")`);
     }
-
-    if (winner) {
-      this.colorVariant = winner;
-      await this.setColorToken(original).catch(() => {});
-      say(`\nAdopted "${winner}" for colour.`);
-    } else {
-      say('\nNo candidate changed the colour this table reports.');
-    }
-    return { lines: lines.join('\n'), winner };
+    say('');
+    say('Scan complete.');
+    return { lines: lines.join('\n'), winner: null };
   }
 
   // Try each documented upload-data command id with a one-packet pattern.
@@ -3036,18 +3113,17 @@ class DriftTable extends EventTarget {
       }
     };
 
-    const probe = async (label, fn, read, waitMs = 2200) => {
-      const before = read ? read() : null;
-      this._probeFrames = [];
-      try { await fn(); } catch (e) { say(`  ${label}: send FAILED (${e.message})`); this._probeFrames = null; return; }
+    // Judge by byte-level changes across the table's own status frames. The
+    // decoded colour and brightness fields proved static on this firmware, so
+    // comparing them reported "no effect" even when the table visibly reacted.
+    const probe = async (label, fn, _read, waitMs = 2400) => {
+      const before = this.statusSnapshot();
+      try { await fn(); } catch (e) { say(`  ${label}: send FAILED (${e.message})`); return; }
       await settle(waitMs);
-      const frames = this._probeFrames; this._probeFrames = null;
-      const after = read ? read() : null;
-      const noise = /^7B(0530|0837|08B7|0A37|0AB7|0531|0536)/;
-      const replies = frames.filter(f => !noise.test(f));
-      if (!read) say(`  ${label}: sent, ${replies.length} notable frames`);
-      else if (String(before) === String(after)) say(`  ${label}: NO CHANGE (still ${before})`);
-      else say(`  ${label}: CHANGED ${before} -> ${after}`);
+      const diff = this.diffSince(before);
+      if (!diff.length) { say(`  ${label}: no change in any status frame`); return; }
+      say(`  ${label}: REACTION`);
+      for (const d of diff) say(`      ${d.key}: ${d.note}`);
     };
 
     say(`Drift diagnostics - firmware ${this.state?.firmware || 'unknown'}`);
@@ -3257,7 +3333,7 @@ const { DriftTable, TIMING } = BLE;
 
 
 
-const BUILD = '20261206-2358';
+const BUILD = '20261207-0015';
 const $ = sel => document.querySelector(sel);
 const $$ = sel => Array.from(document.querySelectorAll(sel));
 const fmt = n => n.toLocaleString();
@@ -3473,10 +3549,9 @@ table.addEventListener('state', e => {
   $('#npSub').textContent = bits.join(' · ');
   $('#npState').textContent = s.runState;
   if (s.colorToken) markActiveSwatch(s.colorToken);
-  if (typeof s.brightness === 'number' && document.activeElement !== $('#bri')) {
-    $('#bri').value = s.brightness;
-    $('#briVal').textContent = `${s.brightness}%`;
-  }
+  // Note: the brightness byte in this frame has proven static on A_15
+  // firmware, so it is reported in diagnostics but never written back to the
+  // slider - doing so would overwrite whatever the user just set.
   if (s.firmware) $('#diagFirmware').textContent = s.firmware;
 
   $('#playIcon').innerHTML = s.playState === 1
@@ -4244,6 +4319,8 @@ $('#xferMode').addEventListener('change', () => {
   toast('Transfer mode set');
 });
 
+bindSwitch($('#swProbeOk'), false, () => {});
+
 table.pauseDuringUpload = settings.pauseDuringUpload !== false;
 bindSwitch($('#swPauseUpload'), table.pauseDuringUpload,
   v => { table.pauseDuringUpload = v; persist({ pauseDuringUpload: v }); });
@@ -4299,6 +4376,13 @@ $('#btnSweepColour').addEventListener('click', e =>
   runSweep(e.target, p => table.sweepColour({ onProgress: p })));
 $('#btnSweepUpload').addEventListener('click', e =>
   runSweep(e.target, p => table.sweepUpload(Number($('#sweepSlot').value) || 0, { onProgress: p })));
+$('#btnProbeSubtypes').addEventListener('click', e => {
+  if (!$('#swProbeOk').classList.contains('on')) {
+    toast('Tick the box to confirm first', true);
+    return;
+  }
+  runSweep(e.target, p => table.probeControlSubtypes({ onProgress: p, includeUnknown: true }));
+});
 $('#btnCopySweep').addEventListener('click', async () => {
   try { await navigator.clipboard.writeText(sweepText); toast('Copied'); }
   catch { toast('Could not copy', true); }
